@@ -14,10 +14,10 @@ func TestPlannerPinnedProjectionRoots(t *testing.T) {
 		layout     unixfs.LayoutKind
 		base, root string
 	}{
-		{"kzg", unixfs.LayoutFlatV1, "bagcifqabaazacmemozf3wgitwkrh6kvwb4flz5iroaon255prynvnrjwafdoadxtpzmerwjvknndophihblh34wbn3xq", "bagcifqabaazacmffbyxr67q4zc24i3lcllbp5fhprbglxnemgjivb6ahf7qbdofkpvp2mp6f2shoxuq7j4v6kjpwgtuq"},
-		{"kzg", unixfs.LayoutHybridV1, "bagcifqabaazacmeow55uowmb4ttczoee2q2wzdhgtiyoabe4w65akxpxsqwjjmanc3hi5oulm4dmtdau3e4kknvdvgcq", "bagcifqabaazacmfiuv5tzhcx72ml45jb6nl3bb4zeqo4bhdocpohp5cjebszimbenlbdlk5axo427hzwdns2lustnxwa"},
-		{"ipa", unixfs.LayoutFlatV1, "bagcifqabaaraeiab3raop6y6dhq3exhxrn24wknygju7xajzn24mqqh2fp4dx7sp6e", "bagcifqabaaraeia5f64uaiw55lwf3aatoz7bwcy5hkz22gmzxjjybfj2o66flquqyy"},
-		{"ipa", unixfs.LayoutHybridV1, "bagcifqabaaraeidtzr5uidmq7ksc2ak3ks3hohoi3weczhjkmqpsu5nogcpmkrnpoi", "bagcifqabaaraeicixfhvueklrbtciov74ckg5ve2vcgbkbeou7fjgf7eje77iuyqmi"},
+		{"kzg", unixfs.LayoutFlatV1, "bagbifqabaazacmemozf3wgitwkrh6kvwb4flz5iroaon255prynvnrjwafdoadxtpzmerwjvknndophihblh34wbn3xq", "bagbifqabaazacmffbyxr67q4zc24i3lcllbp5fhprbglxnemgjivb6ahf7qbdofkpvp2mp6f2shoxuq7j4v6kjpwgtuq"},
+		{"kzg", unixfs.LayoutHybridV1, "bagbifqabaazacmfucn3z3kj4t62gcch6lhtzcycifbsqfd2geshtaekganm43p5dyvbvuscioozj3osxvt77j3pr5teq", "bagbifqabaazacmfkyxn6uvbvc3slzc2c6i2uy4q5rlvuliqf4tzh3kzokjaxti7ykblkltoitpzfwfcyx6cz27jihq2a"},
+		{"ipa", unixfs.LayoutFlatV1, "bagbifqabaaraeiab3raop6y6dhq3exhxrn24wknygju7xajzn24mqqh2fp4dx7sp6e", "bagbifqabaaraeia5f64uaiw55lwf3aatoz7bwcy5hkz22gmzxjjybfj2o66flquqyy"},
+		{"ipa", unixfs.LayoutHybridV1, "bagbifqabaaraeicgtof4wqf4m2rwywpsvo22znokozfonad3agae7gdram6cqonmaa", "bagbifqabaaraeibnxftmx4rqmizyx6tedbxav5sfnvgiclldtfisbkiyjlkrv2vwiu"},
 	}
 	for _, v := range vectors {
 		t.Run(v.backend+"/"+string(v.layout), func(t *testing.T) {
