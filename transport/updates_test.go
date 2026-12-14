@@ -21,6 +21,44 @@ type updateRoundTrip func(*http.Request) (*http.Response, error)
 
 func (fn updateRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
 
+func TestEmptyLabelRejectedBeforeTransport(t *testing.T) {
+	rt := updateRoundTrip(func(*http.Request) (*http.Response, error) {
+		t.Fatal("empty label reached HTTP transport")
+		return nil, nil
+	})
+	client, err := New(Options{BaseURL: "https://gateway.invalid", HTTPClient: &http.Client{Transport: rt}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := maltcid.RootDescriptor{Layout: maltcid.Map, DerivationProfile: uint8(derivation.SHA256), Profile: maltcid.KZG4096}
+	root, err := maltcid.NewRoot(d, bytes.Repeat([]byte{1}, 48))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := cid.MustParse("bafkqaaa")
+	value := target.String()
+	candidate := protocol.AuthenticationCandidate{
+		Profile: protocol.AuthenticationProfile, Root: root.String(),
+		State: engine.State{Descriptor: d, Entries: []engine.Entry{{Label: []byte{}, Target: target}}},
+	}
+	if _, err := client.MaterializeAuthentication(t.Context(), candidate); err == nil {
+		t.Fatal("accepted empty candidate label")
+	}
+	batch := protocol.AuthenticationBatch{
+		Profile: protocol.AuthenticationBatchProfile, TransactionID: "empty-label",
+		Base: root.String(), Root: root.String(), Candidates: []protocol.AuthenticationCandidate{candidate},
+	}
+	if _, err := client.MaterializeAuthenticationBatch(t.Context(), batch); err == nil {
+		t.Fatal("accepted empty batch label")
+	}
+	delta := protocol.AuthenticationDelta{
+		Profile: protocol.AuthenticationDeltaProfile, Changes: []protocol.AuthenticationChange{{Label: []byte{}, After: &value}},
+	}
+	if _, err := client.SubmitUpdate(t.Context(), cid.Undef, root, delta); err == nil {
+		t.Fatal("accepted empty delta label")
+	}
+}
+
 func TestUpdateBodiesUseOnlyChangedBindings(t *testing.T) {
 	descriptor := maltcid.RootDescriptor{Layout: maltcid.Map, DerivationProfile: uint8(derivation.SHA256), Profile: maltcid.KZG4096}
 	candidate := func(mark byte) protocol.AuthenticationCandidate {

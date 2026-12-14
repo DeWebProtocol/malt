@@ -112,7 +112,7 @@ func (c *Client) outgoingUpdate(ctx context.Context, candidate protocol.Authenti
 	return update{Base: previous, Root: cid.MustParse(candidate.Root).String(), Delta: delta}, err
 }
 
-// Use original bytes, including empty labels. Explicit List deletions let
+// Preserve the original nonempty label bytes. Explicit List deletions let
 // Core derive extent from the remaining bindings, including sparse tails.
 func relationDelta(before, after engine.State) (protocol.AuthenticationDelta, error) {
 	d := protocol.AuthenticationDelta{Profile: protocol.AuthenticationDeltaProfile, Changes: []protocol.AuthenticationChange{}}
