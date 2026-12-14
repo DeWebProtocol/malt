@@ -67,6 +67,7 @@ const (
 // Client is a thin HTTP transport. It never establishes trust in a returned
 // root, target, ProofList, or payload.
 type Client struct {
+	before                beforeImages
 	baseURL               string
 	http                  *http.Client
 	operatorBearerToken   string

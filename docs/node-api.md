@@ -24,7 +24,7 @@ flowchart TD
 | `CAS` | `Put`, `PutWithCodec`, `Get`, `Has` | Immutable bytes and write identities are CID-bound |
 | `BatchCAS` | Ordered `PutBatch`, `HasBatch` | The same CAS semantics; optional batching |
 | `Authentication` | `Authenticate` | Untrusted Core evidence for the caller's exact request |
-| `AuthenticationWriter` | `AuthenticationCandidate`, `MaterializeAuthentication` | Complete candidate transfer for the exact Root |
+| `AuthenticationWriter` | `AuthenticationCandidate`, `MaterializeAuthentication` | Local candidate for the exact Root, delta transport over HTTP |
 | `AuthenticationBatch` | `MaterializeAuthenticationBatch` | Core receipt for the exact dependency-ordered batch |
 | `DatasetBranch` | `DatasetBinding`, `ObserveHead`, `ApplyCandidate` | Untrusted branch observations and explicit publication results |
 
@@ -32,6 +32,22 @@ A successful pointer result is non-nil. Candidate schema validation and Root
 identity checks happen before writes or before returning a candidate. They do
 not replace cryptographic verification of exported state or query evidence.
 Authentication values and receipts use Core's existing `protocol` types.
+
+The HTTP client submits only `r0`, `r1` and `delta` to
+`POST /v1/authentication/updates`. Use `Client.SubmitUpdate` with the selected
+base, locally computed Root and Core delta when those are already available.
+An undefined base is encoded as an empty string for creation. For a batch,
+`POST /v1/authentication/update-batches` carries the transaction ID, expected Core digest and
+ordered per-object triples inside `delta`. The client checks the exact
+Core receipt against its local batch before accepting the acknowledgement.
+
+For callers using the candidate interface, the transport compares original
+bindings with the selected base. A cold `GET /v1/authentication/updates/{root}`
+returns all original bindings as insertions from an empty base. The client
+recomputes the Root before use. Derived node vectors stay local. The cache
+only accelerates diffs and never serves as evidence of remote durability.
+Payload bytes continue to use CAS. Deploy the Gateway update routes before
+upgrading clients. There is no fallback to full candidate uploads.
 
 Services honor context cancellation before effects. CAS `Get` returns
 caller-owned bytes, binds them to the requested CID, and reports missing blocks

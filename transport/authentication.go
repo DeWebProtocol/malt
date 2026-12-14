@@ -3,12 +3,9 @@ package transport
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"net/url"
 
-	"github.com/dewebprotocol/malt-client/nodeapi"
-	"github.com/dewebprotocol/malt-core/maltcid"
+	"github.com/dewebprotocol/malt-core/engine"
 	"github.com/dewebprotocol/malt-core/protocol"
 	cid "github.com/ipfs/go-cid"
 )
@@ -33,51 +30,36 @@ func (c *Client) Authenticate(ctx context.Context, q protocol.AuthenticationRequ
 	}
 	return &result, nil
 }
-func (c *Client) AuthenticationCandidate(ctx context.Context, root cid.Cid) (*protocol.AuthenticationCandidate, error) {
-	if _, _, err := maltcid.ParseRoot(root); err != nil {
-		return nil, err
-	}
-	var raw json.RawMessage
-	if err := c.doNative(ctx, http.MethodGet, "/v1/authentication/candidates/"+url.PathEscape(root.String()), nil, nil, &raw); err != nil {
-		return nil, err
-	}
-	result, err := protocol.DecodeAuthenticationCandidate(raw)
-	if err != nil {
-		return nil, err
-	}
-	if err := nodeapi.ValidateCandidateResult(root, &result); err != nil {
-		return nil, err
-	}
-	return &result, nil
-}
+
 func (c *Client) MaterializeAuthentication(ctx context.Context, candidate protocol.AuthenticationCandidate) (cid.Cid, error) {
-	expected, err := nodeapi.CandidateRoot(candidate)
+	op, err := c.outgoingUpdate(ctx, candidate, nil)
 	if err != nil {
 		return cid.Undef, err
 	}
-	var receipt struct {
-		Profile string `json:"profile"`
-		Root    string `json:"root"`
+	root, err := c.sendUpdate(ctx, op)
+	if err == nil {
+		c.before.remember(op.Root, candidate.State)
 	}
-	if err := c.doNative(ctx, http.MethodPost, "/v1/authentication/candidates", nil, candidate, &receipt); err != nil {
-		return cid.Undef, err
-	}
-	root, err := cid.Decode(receipt.Root)
-	if err != nil || receipt.Profile != protocol.AuthenticationProfile {
-		return cid.Undef, fmt.Errorf("materialization receipt changed candidate Root")
-	}
-	if err := nodeapi.ValidateMaterializedRoot(expected, root); err != nil {
-		return cid.Undef, err
-	}
-	return root, nil
+	return root, err
 }
 
 func (c *Client) MaterializeAuthenticationBatch(ctx context.Context, batch protocol.AuthenticationBatch) (protocol.AuthenticationReceipt, error) {
-	if err := batch.Validate(); err != nil {
+	digest, err := batch.Digest()
+	if err != nil {
 		return protocol.AuthenticationReceipt{}, err
 	}
+	out := updateBatch{Base: batch.Base, Root: batch.Root, Delta: batchChanges{TransactionID: batch.TransactionID, Digest: digest}}
+	staged := make(map[string]engine.State, len(batch.Candidates))
+	for _, candidate := range batch.Candidates {
+		op, err := c.outgoingUpdate(ctx, candidate, staged)
+		if err != nil {
+			return protocol.AuthenticationReceipt{}, err
+		}
+		staged[op.Root] = candidate.State
+		out.Delta.Updates = append(out.Delta.Updates, op)
+	}
 	var raw json.RawMessage
-	if err := c.doNative(ctx, http.MethodPost, "/v1/authentication/batches", nil, batch, &raw); err != nil {
+	if err := c.doNative(ctx, http.MethodPost, "/v1/authentication/update-batches", nil, out, &raw); err != nil {
 		return protocol.AuthenticationReceipt{}, err
 	}
 	receipt, err := protocol.DecodeAuthenticationReceipt(raw)
@@ -86,6 +68,9 @@ func (c *Client) MaterializeAuthenticationBatch(ctx context.Context, batch proto
 	}
 	if err := receipt.Validate(batch); err != nil {
 		return protocol.AuthenticationReceipt{}, err
+	}
+	for root, state := range staged {
+		c.before.remember(root, state)
 	}
 	return receipt, nil
 }
