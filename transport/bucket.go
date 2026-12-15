@@ -55,6 +55,7 @@ type BucketRef struct {
 }
 
 type BucketCommit struct {
+	nodeapi.CommitSignature
 	ID           string    `json:"id"`
 	BucketID     string    `json:"bucket_id"`
 	Root         string    `json:"root"`
@@ -75,15 +76,16 @@ type BucketConflict struct {
 }
 
 type BucketPushRequest struct {
-	PushID        string `json:"push_id"`
-	Branch        string `json:"branch,omitempty"`
-	BaseCommit    string `json:"base_commit,omitempty"`
-	BaseRoot      string `json:"base_root,omitempty"`
-	CandidateRoot string `json:"candidate_root"`
-	BaseRevision  uint64 `json:"base_revision"`
-	ChangeSetCID  string `json:"change_set_cid,omitempty"`
-	Message       string `json:"message,omitempty"`
-	MergePolicy   string `json:"merge_policy,omitempty"`
+	SignedCommit  *nodeapi.Commit `json:"signed_commit,omitempty"`
+	PushID        string          `json:"push_id"`
+	Branch        string          `json:"branch,omitempty"`
+	BaseCommit    string          `json:"base_commit,omitempty"`
+	BaseRoot      string          `json:"base_root,omitempty"`
+	CandidateRoot string          `json:"candidate_root"`
+	BaseRevision  uint64          `json:"base_revision"`
+	ChangeSetCID  string          `json:"change_set_cid,omitempty"`
+	Message       string          `json:"message,omitempty"`
+	MergePolicy   string          `json:"merge_policy,omitempty"`
 }
 
 type BucketPushResult struct {
@@ -252,6 +254,24 @@ func (c *Client) CreateBucketBranch(ctx context.Context, name, fromCommit string
 	return &result, nil
 }
 
+// PrepareCommit lets a durable caller freeze a client signature before
+// sending the first push, so recovery needs no access to the old private key.
+func (c *Client) PrepareCommit(ctx context.Context, request nodeapi.ApplyRequest) (*nodeapi.Commit, error) {
+	if err := c.requireSelectedBucket(); err != nil {
+		return nil, err
+	}
+	normalized, err := nodeapi.NormalizeApplyRequest(c.SelectedBucketBranch(), request)
+	if err != nil {
+		return nil, err
+	}
+	var identity nodeapi.SigningInfo
+	if err := c.doTenant(ctx, http.MethodGet, c.bucketRoute("/signing-info"), nil, &identity); err != nil {
+		return nil, err
+	}
+	signed, err := nodeapi.SignApply(c.bucketID, identity.Author, normalized, time.Now(), c.commitKey)
+	return signed.SignedCommit, err
+}
+
 func (c *Client) PushBucket(ctx context.Context, request BucketPushRequest) (*BucketPushResult, error) {
 	if err := c.requireSelectedBucket(); err != nil {
 		return nil, err
@@ -264,7 +284,26 @@ func (c *Client) PushBucket(ctx context.Context, request BucketPushRequest) (*Bu
 	if err != nil {
 		return nil, err
 	}
-	request = BucketPushRequest{
+	var identity nodeapi.SigningInfo
+	if err := c.doTenant(ctx, http.MethodGet, c.bucketRoute("/signing-info"), nil, &identity); err != nil {
+		return nil, err
+	}
+	if identity.Author == "" || identity.MergeKey == "" {
+		return nil, fmt.Errorf("incomplete signing identity")
+	}
+	explicit := request.SignedCommit != nil
+	if !explicit {
+		normalized, err = nodeapi.SignApply(c.bucketID, identity.Author, normalized, time.Now(), c.commitKey)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		normalized.SignedCommit = request.SignedCommit
+		if err := nodeapi.VerifyApplyCommit(c.bucketID, identity.Author, normalized, *request.SignedCommit); err != nil {
+			return nil, err
+		}
+	}
+	request = BucketPushRequest{SignedCommit: normalized.SignedCommit,
 		PushID: normalized.OperationID, Branch: normalized.Branch, BaseCommit: normalized.BaseCommit,
 		BaseRoot: normalized.BaseRoot, CandidateRoot: normalized.CandidateRoot, BaseRevision: normalized.BaseRevision,
 		ChangeSetCID: normalized.ChangeSetCID, Message: normalized.Message, MergePolicy: normalized.MergePolicy,
@@ -300,6 +339,12 @@ func (c *Client) PushBucket(ctx context.Context, request BucketPushRequest) (*Bu
 	}
 	if resp.StatusCode == http.StatusConflict && result.Status != "branched" {
 		return nil, responseErrorData(resp.StatusCode, body)
+	}
+	if err := nodeapi.ValidateApplyResult(c.bucketID, normalized, applyResultFromBucketPush(result)); err != nil {
+		return nil, err
+	}
+	if result.Candidate.PublicKey != normalized.SignedCommit.PublicKey || (explicit && result.Candidate.ID != normalized.SignedCommit.ID) || result.Candidate.Author != identity.Author || (result.Status == "merged" && result.Commit.PublicKey != identity.MergeKey) {
+		return nil, fmt.Errorf("unexpected commit signer")
 	}
 	if err := c.validatePushResult(request, result, resp.StatusCode); err != nil {
 		return nil, err
@@ -536,7 +581,7 @@ func refPointsToCommit(ref BucketRef, commit BucketCommit) bool {
 }
 
 func equalBucketCommit(left, right BucketCommit) bool {
-	if left.ID != right.ID || left.BucketID != right.BucketID || left.Root != right.Root || left.BaseRoot != right.BaseRoot || left.Author != right.Author || left.Credential != right.Credential || left.ChangeSetCID != right.ChangeSetCID || left.Message != right.Message || !left.CreatedAt.Equal(right.CreatedAt) || len(left.Parents) != len(right.Parents) {
+	if left.ID != right.ID || left.BucketID != right.BucketID || left.Root != right.Root || left.BaseRoot != right.BaseRoot || left.CommitSignature != right.CommitSignature || left.Author != right.Author || left.Credential != right.Credential || left.ChangeSetCID != right.ChangeSetCID || left.Message != right.Message || !left.CreatedAt.Equal(right.CreatedAt) || len(left.Parents) != len(right.Parents) {
 		return false
 	}
 	for i := range left.Parents {

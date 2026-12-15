@@ -126,3 +126,24 @@ update endpoint, publication permission or portable transition proof. Callers
 across a trust boundary verify returned state/proofs with Core at their selected
 Root. UnixFS owns projection and file encoding; node implementations own durable
 relations and reconstructible caches.
+
+### Signed publication
+
+Every Gateway push carries a client-signed Ed25519 commit. Direct Node API
+callers normalize the request for the selected branch and call
+`nodeapi.SignApply` with the authenticated subject, creation time and key.
+The HTTP adapter fetches the subject and merge key from the authenticated
+Bucket signing-info endpoint. It signs locally using `Options.CommitKey`
+or an ephemeral per-client key. Bucket sync freezes the signed object with
+the pending operation before sending it, including across restarts. Raw
+adapter users can call `PrepareCommit` and retain the resulting object.
+The Gateway signs only a two-parent automatic merge.
+
+`Commit.signingBytes` defines the ordered, length-prefixed UTF-8 fields,
+including the original publication selector, push ID, policy and base revision.
+The ID is `cmt_` followed by unpadded base64url of SHA-256 over the signing
+bytes and raw Ed25519 signature. The original selector remains immutable
+when another ref is created. Signatures do not promote a trusted root.
+A self-contained key verifies the signature, while user identity depends on
+the authenticated session at publication. The advertised merge key has no
+independent trust anchor unless pinned separately.

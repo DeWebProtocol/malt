@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,6 +32,9 @@ func (e *Error) Error() string {
 
 // Options configures the public managed-gateway transport.
 type Options struct {
+	// CommitKey optionally supplies a stable Ed25519 key for Bucket writes.
+	// With no configured key, each Client gets its own ephemeral key.
+	CommitKey  ed25519.PrivateKey
 	BaseURL    string
 	HTTPClient *http.Client
 	// TenantBearerToken authenticates managed Bucket routes. BucketID selects
@@ -67,6 +71,7 @@ const (
 // Client is a thin HTTP transport. It never establishes trust in a returned
 // root, target, ProofList, or payload.
 type Client struct {
+	commitKey             ed25519.PrivateKey
 	before                beforeImages
 	baseURL               string
 	http                  *http.Client
@@ -129,7 +134,24 @@ func New(opts Options) (*Client, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 5 * time.Minute}
 	}
-	return &Client{
+	var commitKey ed25519.PrivateKey
+	if bucketID != "" {
+		if opts.CommitKey != nil {
+			if len(opts.CommitKey) != ed25519.PrivateKeySize {
+				return nil, fmt.Errorf("invalid commit key")
+			}
+			commitKey = ed25519.NewKeyFromSeed(opts.CommitKey.Seed())
+			if !commitKey.Equal(opts.CommitKey) {
+				return nil, fmt.Errorf("inconsistent commit key")
+			}
+		} else {
+			_, commitKey, err = ed25519.GenerateKey(nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return &Client{commitKey: commitKey,
 		baseURL: baseURL, http: httpClient, operatorBearerToken: operatorToken,
 		tenantBearerToken: tenantToken, deviceAuthorizer: deviceAuthorizer,
 		bucketID: bucketID, bucketBranch: bucketBranch,

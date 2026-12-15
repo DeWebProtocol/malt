@@ -49,6 +49,8 @@ func TestBucketClientScopesNativeRoutesAndAcceptsConflictResult(t *testing.T) {
 			default:
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			}
+		case "/v1/buckets/bkt_one/signing-info":
+			_ = json.NewEncoder(w).Encode(nodeapi.SigningInfo{Author: "alice", MergeKey: "test"})
 		case "/v1/buckets/bkt_one/push":
 			if err := json.NewDecoder(r.Body).Decode(&receivedPush); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
@@ -62,11 +64,11 @@ func TestBucketClientScopesNativeRoutesAndAcceptsConflictResult(t *testing.T) {
 			w.WriteHeader(http.StatusConflict)
 			branch := client.BucketRef{
 				BucketID: "bkt_one", Name: "conflicts/alice/conflict_one", Kind: "conflict", State: "open",
-				CommitID: "cmt_candidate", Root: target.String(), Revision: 1, CreatedAt: now, UpdatedAt: now,
+				CommitID: receivedPush.SignedCommit.ID, Root: target.String(), Revision: 1, CreatedAt: now, UpdatedAt: now,
 			}
 			candidate := client.BucketCommit{
-				ID: "cmt_candidate", BucketID: "bkt_one", Root: target.String(), Parents: []string{"cmt_one"},
-				BaseRoot: root.String(), Author: "alice", CreatedAt: now,
+				CommitSignature: receivedPush.SignedCommit.CommitSignature, ID: receivedPush.SignedCommit.ID, BucketID: "bkt_one", Root: target.String(), Parents: []string{"cmt_one"},
+				BaseRoot: root.String(), Author: "alice", CreatedAt: receivedPush.SignedCommit.CreatedAt,
 			}
 			_ = json.NewEncoder(w).Encode(client.BucketPushResult{
 				Status:    "branched",
@@ -264,14 +266,16 @@ func TestBucketClientBindsHeadAndPushToExplicitBranch(t *testing.T) {
 						BucketID: "bkt_one", Name: branch.ref, Kind: "explicit", State: "open",
 						Revision: 0, CreatedAt: now, UpdatedAt: now,
 					})
+				case "/v1/buckets/bkt_one/signing-info":
+					_ = json.NewEncoder(w).Encode(nodeapi.SigningInfo{Author: "alice", MergeKey: "test"})
 				case "/v1/buckets/bkt_one/push":
 					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 						t.Fatal(err)
 					}
 					w.WriteHeader(http.StatusCreated)
 					candidate := client.BucketCommit{
-						ID: "opaque-candidate", BucketID: "bkt_one", Root: candidateRoot.String(),
-						Author: "alice", CreatedAt: now,
+						CommitSignature: request.SignedCommit.CommitSignature, ID: request.SignedCommit.ID, BucketID: "bkt_one", Root: candidateRoot.String(),
+						Author: "alice", CreatedAt: request.SignedCommit.CreatedAt,
 					}
 					_ = json.NewEncoder(w).Encode(client.BucketPushResult{
 						Status: "fast_forward",
@@ -419,7 +423,11 @@ func TestBucketPushRejectsUnboundGatewayResults(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/signing-info") {
+					_ = json.NewEncoder(w).Encode(nodeapi.SigningInfo{Author: "alice", MergeKey: "test"})
+					return
+				}
 				w.WriteHeader(test.status)
 				_ = json.NewEncoder(w).Encode(test.value)
 			}))

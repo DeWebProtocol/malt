@@ -26,6 +26,7 @@ type ObservedHead struct {
 }
 
 type Commit struct {
+	CommitSignature
 	ID           string    `json:"id"`
 	DatasetID    string    `json:"bucket_id"`
 	Root         string    `json:"root"`
@@ -46,14 +47,15 @@ type Conflict struct {
 }
 
 type ApplyRequest struct {
-	OperationID   string `json:"push_id"`
-	Branch        string `json:"branch,omitempty"`
-	BaseCommit    string `json:"base_commit,omitempty"`
-	BaseRoot      string `json:"base_root,omitempty"`
-	CandidateRoot string `json:"candidate_root"`
-	BaseRevision  uint64 `json:"base_revision"`
-	ChangeSetCID  string `json:"change_set_cid,omitempty"`
-	Message       string `json:"message,omitempty"`
+	SignedCommit  *Commit `json:"signed_commit,omitempty"`
+	OperationID   string  `json:"push_id"`
+	Branch        string  `json:"branch,omitempty"`
+	BaseCommit    string  `json:"base_commit,omitempty"`
+	BaseRoot      string  `json:"base_root,omitempty"`
+	CandidateRoot string  `json:"candidate_root"`
+	BaseRevision  uint64  `json:"base_revision"`
+	ChangeSetCID  string  `json:"change_set_cid,omitempty"`
+	Message       string  `json:"message,omitempty"`
 	// MergePolicy "preserve" retains a stale candidate on a conflict branch
 	// instead of asking the service to compute a merged Root.
 	MergePolicy string `json:"merge_policy,omitempty"`
@@ -192,6 +194,20 @@ func ValidateApplyResult(datasetID string, request ApplyRequest, value ApplyResu
 	if err := validateCommit(datasetID, value.Commit); err != nil {
 		return fmt.Errorf("remote returned an invalid final dataset commit: %w", err)
 	}
+	if request.SignedCommit != nil || value.Candidate.Signature != "" || value.Commit.Signature != "" {
+		if request.SignedCommit != nil && request.SignedCommit.PublicKey != value.Candidate.PublicKey {
+			return fmt.Errorf("unexpected candidate signing key")
+		}
+		if err := VerifyApplyCommit(datasetID, value.Candidate.Author, request, value.Candidate); err != nil {
+			return err
+		}
+		if err := VerifyCommit(value.Commit); err != nil {
+			return err
+		}
+		if value.Status == "merged" && (value.Commit.Signer != "gateway" || value.Commit.OperationID != request.OperationID || value.Commit.Branch != request.Branch || value.Commit.BaseRevision != request.BaseRevision || value.Commit.MergePolicy != request.MergePolicy) {
+			return fmt.Errorf("invalid signed merge context")
+		}
+	}
 	if value.Candidate.Root != request.CandidateRoot {
 		return fmt.Errorf("remote returned a dataset candidate for a different root")
 	}
@@ -312,6 +328,6 @@ func refPointsToCommit(ref ObservedHead, commit Commit) bool {
 func equalCommit(left, right Commit) bool {
 	return left.ID == right.ID && left.DatasetID == right.DatasetID && left.Root == right.Root &&
 		slices.Equal(left.Parents, right.Parents) && left.BaseRoot == right.BaseRoot &&
-		left.Author == right.Author && left.Credential == right.Credential &&
+		left.CommitSignature == right.CommitSignature && left.Author == right.Author && left.Credential == right.Credential &&
 		left.ChangeSetCID == right.ChangeSetCID && left.Message == right.Message && left.CreatedAt.Equal(right.CreatedAt)
 }
