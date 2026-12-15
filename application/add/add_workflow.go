@@ -51,7 +51,8 @@ func addInputsWithMALTUnixFS(ctx context.Context, remote Materializer, casClient
 	}
 	defer func() { err = errors.Join(err, staging.Close()) }()
 	local := preparedMaterializer{Materializer: remote, staging: staging}
-	projection, err := newProjectionWriter(ctx, local, unixFSLayoutKind(opts.Layout))
+	layout := unixfs.LayoutKind(opts.Layout)
+	projection, err := newProjectionWriter(ctx, local, layout)
 	if err != nil {
 		return nil, err
 	}
@@ -62,13 +63,13 @@ func addInputsWithMALTUnixFS(ctx context.Context, remote Materializer, casClient
 
 	rootNode := staged.Root
 	if strings.TrimSpace(root) != "" {
-		existing, err := loadExistingCurrentTree(ctx, remote, casClient, root, unixFSLayoutKind(opts.Layout))
+		existing, err := loadExistingCurrentTree(ctx, remote, casClient, root, layout)
 		if err != nil {
 			return nil, err
 		}
 		rootNode = unixfs.MergeStagedNodes(existing, staged.Root)
 	}
-	mat, err := materializeDirectory(ctx, projection, staging, rootNode, unixFSLayoutKind(opts.Layout))
+	mat, err := materializeDirectory(ctx, projection, staging, rootNode, layout)
 	if err != nil {
 		return nil, err
 	}

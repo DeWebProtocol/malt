@@ -46,7 +46,6 @@ const (
 	ConflictPreserveLocal ConflictPolicy = "preserve_local"
 	LayoutRootedV1        LayoutPolicy   = "rooted-v1"
 	LayoutFlatV1          LayoutPolicy   = "flat-v1"
-	LayoutHybridV1        LayoutPolicy   = "hybrid-v1"
 )
 
 // Spec is the durable identity and local policy for one mount. TrustAlias is
@@ -136,13 +135,23 @@ func (s *Store) Get(id string) (Record, error) {
 // mount I/O begins. An equal desired Spec is idempotent; a pending-unmount
 // tombstone must be cleaned before the identity can be mounted again.
 func (s *Store) PutDesired(spec Spec) (Record, error) {
+	record, _, err := s.reserveDesired(spec)
+	return record, err
+}
+
+// reserveDesired checks whether this call created the reservation under the
+// same registry lock as the write, so a retry cannot undo an earlier mount.
+func (s *Store) reserveDesired(spec Spec) (Record, bool, error) {
 	spec, err := normalizeSpec(spec)
 	if err != nil {
-		return Record{}, err
+		return Record{}, false, err
 	}
 	var result Record
+	var created bool
 	err = s.withState(true, func() error {
-		if existing, ok := s.state.Records[spec.ID]; ok {
+		existing, ok := s.state.Records[spec.ID]
+		created = !ok
+		if ok {
 			if existing.Spec != spec {
 				return ErrIdentityReuse
 			}
@@ -162,7 +171,19 @@ func (s *Store) PutDesired(spec Spec) (Record, error) {
 		s.state.Records[spec.ID] = result
 		return nil
 	})
-	return result, err
+	return result, created, err
+}
+
+// cancelReservation is only for a newly rejected Spec before platform I/O.
+// Preserve any replacement or pending unmount written since the reservation.
+func (s *Store) cancelReservation(record Record) error {
+	return s.withState(true, func() error {
+		if !record.Desired || s.state.Records[record.Spec.ID] != record {
+			return ErrIdentityReuse
+		}
+		delete(s.state.Records, record.Spec.ID)
+		return nil
+	})
 }
 
 // MarkPendingUnmount persists the cleanup intent before platform unmount I/O.
@@ -413,8 +434,11 @@ func normalizeSpec(spec Spec) (_ Spec, err error) {
 		if spec.ConflictPolicy != ConflictPreserveLocal {
 			return Spec{}, fmt.Errorf("write-back mount requires preserve-local conflict policy")
 		}
-		if spec.LayoutPolicy != LayoutFlatV1 && spec.LayoutPolicy != LayoutHybridV1 && spec.LayoutPolicy != LayoutRootedV1 {
-			return Spec{}, fmt.Errorf("write-back mount requires flat-v1, hybrid-v1 or rooted-v1 layout policy")
+		if spec.LayoutPolicy == "" {
+			spec.LayoutPolicy = LayoutFlatV1
+		}
+		if spec.LayoutPolicy != LayoutFlatV1 && spec.LayoutPolicy != LayoutRootedV1 {
+			return Spec{}, fmt.Errorf("write-back mount requires flat-v1 or rooted-v1 layout policy")
 		}
 	default:
 		return Spec{}, fmt.Errorf("mount write policy %q is unsupported", spec.WritePolicy)

@@ -193,7 +193,7 @@ func NewReader(opts ReaderOptions) (Reader, error) {
 		return nil, fmt.Errorf("unixfs block getter is nil")
 	}
 	if opts.Layout == "" {
-		opts.Layout = LayoutHybridV1
+		opts.Layout = LayoutFlatV1
 	}
 	layout, err := ParseLayoutKind(string(opts.Layout))
 	if err != nil {
@@ -241,9 +241,13 @@ func stagedProjectionKey(root cid.Cid, segments []string) stagedProjectionCacheK
 // NewWriter constructs a verified reader plus the narrowly scoped immutable
 // block/root capabilities required to materialize write candidates.
 func NewWriter(opts WriterOptions) (Writer, error) {
-	kind := LayoutHybridV1
-	if opts.Layout != nil {
-		kind = opts.Layout.Kind()
+	layout := opts.Layout
+	if layout == nil {
+		layout = flatLayout{}
+	}
+	kind := layout.Kind()
+	if _, err := NewLayout(kind); err != nil {
+		return nil, err
 	}
 	if opts.Roots == nil || opts.Payloads == nil {
 		remote, ok := opts.Remote.(nodeapi.AuthenticationWriter)
@@ -277,17 +281,6 @@ func NewWriter(opts WriterOptions) (Writer, error) {
 	}
 	if lists == nil {
 		return nil, fmt.Errorf("unixfs fixed-list payload writer is nil")
-	}
-	layout := opts.Layout
-	if layout == nil {
-		var err error
-		layout, err = NewLayout(LayoutHybridV1)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if _, err := NewLayout(layout.Kind()); err != nil {
-		return nil, err
 	}
 	chunkSize := opts.ChunkSize
 	if chunkSize == 0 {

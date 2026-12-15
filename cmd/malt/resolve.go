@@ -7,7 +7,7 @@ import (
 )
 
 func init() {
-	resolveCmd.Flags().String("layout", "", "UnixFS layout override (defaults to the selected Bucket layout, or hybrid-v1 without a Bucket)")
+	resolveCmd.Flags().String("layout", "", "UnixFS layout override (defaults to the selected Bucket layout, or flat-v1 without a Bucket)")
 	rootCmd.AddCommand(resolveCmd)
 }
 

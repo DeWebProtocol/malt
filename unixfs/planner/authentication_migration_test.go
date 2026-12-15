@@ -15,9 +15,9 @@ func TestPlannerPinnedProjectionRoots(t *testing.T) {
 		base, root string
 	}{
 		{"kzg", unixfs.LayoutFlatV1, "bagbifqabaazacmemozf3wgitwkrh6kvwb4flz5iroaon255prynvnrjwafdoadxtpzmerwjvknndophihblh34wbn3xq", "bagbifqabaazacmffbyxr67q4zc24i3lcllbp5fhprbglxnemgjivb6ahf7qbdofkpvp2mp6f2shoxuq7j4v6kjpwgtuq"},
-		{"kzg", unixfs.LayoutHybridV1, "bagbifqabaazacmfucn3z3kj4t62gcch6lhtzcycifbsqfd2geshtaekganm43p5dyvbvuscioozj3osxvt77j3pr5teq", "bagbifqabaazacmfkyxn6uvbvc3slzc2c6i2uy4q5rlvuliqf4tzh3kzokjaxti7ykblkltoitpzfwfcyx6cz27jihq2a"},
+		{"kzg", unixfs.LayoutRootedV1, "bagbifqabaazacmfiekfaen2joykcwfoyr5bbtq5l75u4b5c5qlckmtx53455pbjtfs4os75arlil7l2fnzucqigo2smq", "bagbifqabaazacmem4y5yknsaqv34y37gd4xzo6cmd3pl7v6snqowhrq5rvluwg7qr4lgkdebcmwjjcnyp5bk2c7jvnga"},
 		{"ipa", unixfs.LayoutFlatV1, "bagbifqabaaraeiab3raop6y6dhq3exhxrn24wknygju7xajzn24mqqh2fp4dx7sp6e", "bagbifqabaaraeia5f64uaiw55lwf3aatoz7bwcy5hkz22gmzxjjybfj2o66flquqyy"},
-		{"ipa", unixfs.LayoutHybridV1, "bagbifqabaaraeicgtof4wqf4m2rwywpsvo22znokozfonad3agae7gdram6cqonmaa", "bagbifqabaaraeibnxftmx4rqmizyx6tedbxav5sfnvgiclldtfisbkiyjlkrv2vwiu"},
+		{"ipa", unixfs.LayoutRootedV1, "bagbifqabaaraeicsstdfm4icm6r5aen4uy4idcpcfiwacedkictj7ss3ym722kr7zu", "bagbifqabaaraeidrtnbqgqlsb2s2fxigxjxlzg6udba3zxq3e5hhhc3mqrkjpg65aq"},
 	}
 	for _, v := range vectors {
 		t.Run(v.backend+"/"+string(v.layout), func(t *testing.T) {

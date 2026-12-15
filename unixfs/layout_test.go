@@ -33,7 +33,7 @@ func (b *flushCountingBlocks) Flush(context.Context) error {
 }
 
 func TestLayoutKindsAreVersionedAndClosed(t *testing.T) {
-	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1} {
+	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		parsed, err := unixfs.ParseLayoutKind(string(kind))
 		if err != nil || parsed != kind {
 			t.Fatalf("ParseLayoutKind(%q) = %q, %v", kind, parsed, err)
@@ -43,9 +43,15 @@ func TestLayoutKindsAreVersionedAndClosed(t *testing.T) {
 			t.Fatalf("NewLayout(%q) = %#v, %v", kind, layout, err)
 		}
 	}
-	for _, invalid := range []string{"", "flat", "hybrid", "FLAT-V2"} {
+	for _, invalid := range []string{"", "flat", "hybrid", "hybrid-v1", "FLAT-V2"} {
 		if _, err := unixfs.ParseLayoutKind(invalid); err == nil {
 			t.Fatalf("ParseLayoutKind(%q) succeeded", invalid)
+		}
+		if _, err := unixfs.NewLayout(unixfs.LayoutKind(invalid)); err == nil {
+			t.Fatalf("NewLayout(%q) succeeded", invalid)
+		}
+		if unixfs.ProjectDirectoryBindings(unixfs.LayoutKind(invalid), nil) != nil {
+			t.Fatalf("ProjectDirectoryBindings accepted %q", invalid)
 		}
 	}
 }

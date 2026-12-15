@@ -94,7 +94,7 @@ and consume public node/runtime capabilities.
   and then completes the exact batch under the accepted-root promotion fence or
   atomically conflicts it. It must not import a concrete Gateway transport or
   expose accepted-root promotion.
-- `unixfs/planner` owns flat-v1/hybrid-v1/rooted-v1 projection from verified
+- `unixfs/planner` owns flat-v1/rooted-v1 projection from verified
   complete typed candidates plus filesystem intent into exact ordered Core
   candidates. It verifies old/new manifest CIDs and must not import trust,
   filesystem, application, HTTP, or a concrete transport.

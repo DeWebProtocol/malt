@@ -148,12 +148,16 @@ func TestBucketClientPreservesAndStrictlyValidatesLayout(t *testing.T) {
 				valid,
 				{
 					ID: "bkt_two", TenantID: "tenant_one", Name: "Two", State: "active",
-					Role: "reader", CreatedBy: "alice", Layout: client.BucketLayoutHybridV1,
+					Role: "reader", CreatedBy: "alice", Layout: client.BucketLayoutRootedV1,
 				},
 			}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/buckets/bkt_one":
 			_ = json.NewEncoder(w).Encode(valid)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/buckets":
+			var request map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request["layout"] != "flat-v1" {
+				t.Errorf("default layout=%q err=%v", request["layout"], err)
+			}
 			_ = json.NewEncoder(w).Encode(valid)
 		default:
 			http.NotFound(w, r)
@@ -170,7 +174,7 @@ func TestBucketClientPreservesAndStrictlyValidatesLayout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listed) != 2 || listed[0].Layout != client.BucketLayoutFlatV1 || listed[1].Layout != client.BucketLayoutHybridV1 {
+	if len(listed) != 2 || listed[0].Layout != client.BucketLayoutFlatV1 || listed[1].Layout != client.BucketLayoutRootedV1 {
 		t.Fatalf("listed Buckets = %#v", listed)
 	}
 	selected, err := transport.GetBucket(t.Context())
@@ -182,7 +186,7 @@ func TestBucketClientPreservesAndStrictlyValidatesLayout(t *testing.T) {
 		t.Fatalf("created Bucket = %#v, err = %v", created, err)
 	}
 
-	for _, layout := range []any{"", "flat", "future-v2", nil} {
+	for _, layout := range []any{"", "flat", "hybrid-v1", "future-v2", nil} {
 		t.Run(fmt.Sprint(layout), func(t *testing.T) {
 			invalidServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				value := map[string]any{
@@ -468,6 +472,9 @@ func TestCreateBucketWithLayoutBindsRequestedLayout(t *testing.T) {
 	remote, err := client.New(client.Options{BaseURL: server.URL, TenantBearerToken: "test"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err = remote.CreateBucketWithLayout(t.Context(), "One", "hybrid-v1"); err == nil {
+		t.Fatal("accepted unsupported Bucket layout")
 	}
 	if _, err = remote.CreateBucketWithLayout(t.Context(), "One", client.BucketLayoutRootedV1); err != nil {
 		t.Fatal(err)

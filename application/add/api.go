@@ -17,8 +17,6 @@ const (
 	TargetMALT      = addTargetMALT
 	TargetMerkleDAG = addTargetMerkleDAG
 	ModelUnixFS     = addModelUnixFS
-	LayoutHybrid    = addLayoutHybrid
-	LayoutHybridV1  = addLayoutHybridV1
 	LayoutFlatV1    = addLayoutFlatV1
 	LayoutRootedV1  = addLayoutRootedV1
 

@@ -19,6 +19,7 @@ import (
 var (
 	ErrManagerClosed          = errors.New("mount manager is closed")
 	ErrWritePolicyUnavailable = errors.New("mount write policy is unavailable")
+	ErrLayoutMismatch         = fmt.Errorf("%w: write-back layout conflicts with selected view", ErrInvalidSpec)
 	ErrWritePolicyViolation   = errors.New("mount write policy was violated")
 	ErrMountCleanupPending    = errors.New("mount cleanup is pending")
 	ErrAlreadyExists          = errors.New("filesystem path already exists")
@@ -208,7 +209,7 @@ func (m *Manager) Mount(ctx context.Context, spec Spec) (Status, error) {
 }
 
 func (m *Manager) mount(ctx context.Context, spec Spec) (Status, error) {
-	record, err := m.store.PutDesired(spec)
+	record, newlyReserved, err := m.store.reserveDesired(spec)
 	if err != nil {
 		return Status{}, err
 	}
@@ -257,8 +258,13 @@ func (m *Manager) mount(ctx context.Context, spec Spec) (Status, error) {
 			if created != nil {
 				binding = &managedWritableBinding{WritableBinding: created}
 			}
-			bindErr = errors.Join(bindErr, m.rollbackFailedMount(ctx, record.Spec.ID, view, nil, nil, binding, viewLease))
-			err := fmt.Errorf("%w: bind write-back filesystem: %w", ErrWritePolicyUnavailable, bindErr)
+			cleanupErr := m.rollbackFailedMount(ctx, record.Spec.ID, view, nil, nil, binding, viewLease)
+			if newlyReserved && created == nil && cleanupErr == nil && errors.Is(bindErr, ErrLayoutMismatch) {
+				if cleanupErr = m.store.cancelReservation(record); cleanupErr == nil {
+					return Status{Spec: record.Spec, LastError: bindErr.Error()}, bindErr
+				}
+			}
+			err := fmt.Errorf("%w: bind write-back filesystem: %w", ErrWritePolicyUnavailable, errors.Join(bindErr, cleanupErr))
 			return m.failureStatus(record, view, err), err
 		}
 		if created == nil {

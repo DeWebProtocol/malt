@@ -14,7 +14,7 @@ not a current build contract. The original plan is available in
 | Gateway | Untrusted query execution, persistent ArcTable/KV/CAS, exact atomic batches, authorization and publication |
 | `transport` | Untrusted native authentication and CAS capabilities; no trust policy |
 | `trust` | Separate accepted, candidate and observed roots; explicit promotion |
-| `unixfs` | Flat/hybrid/rooted application layouts, manifests, typed planning and payload/range binding |
+| `unixfs` | Flat and Rooted application layouts, manifests, typed planning and payload/range binding |
 | `application` | Shared backup, sync, root selection and candidate-only write-back workflows |
 | `internal/runtime` | Reusable composition of local services and transports |
 | `cmd/malt` | CLI and daemon entrypoints |
@@ -28,7 +28,7 @@ response and pass the caller-selected request to Core for decoding.
 
 ## Preserved behavior
 
-The typed migration preserves all three application layouts, complete ordered
+The typed runtime supports both application layouts, complete ordered
 write batches, retry identity, exact durable receipt checks, payload CID and
 range verification, encrypted UnixFS, local staging, and accepted-root fences.
 A materialization receipt or successful HTTP request never accepts a root.

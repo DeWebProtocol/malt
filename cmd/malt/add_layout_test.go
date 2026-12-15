@@ -17,10 +17,10 @@ func TestBindAddLayoutToBucketUsesPersistedLayoutAndRejectsConflicts(t *testing.
 		want     string
 		wantErr  bool
 	}{
-		{name: "default becomes Flat", layout: clientadd.LayoutHybrid, bucket: unixfs.LayoutFlatV1, want: clientadd.LayoutFlatV1},
+		{name: "default follows Rooted Bucket", layout: clientadd.LayoutFlatV1, bucket: unixfs.LayoutRootedV1, want: clientadd.LayoutRootedV1},
 		{name: "explicit Flat matches", layout: clientadd.LayoutFlatV1, explicit: true, bucket: unixfs.LayoutFlatV1, want: clientadd.LayoutFlatV1},
-		{name: "hybrid alias matches Hybrid", layout: clientadd.LayoutHybrid, explicit: true, bucket: unixfs.LayoutHybridV1, want: clientadd.LayoutHybridV1},
-		{name: "explicit mismatch", layout: clientadd.LayoutHybridV1, explicit: true, bucket: unixfs.LayoutFlatV1, wantErr: true},
+		{name: "explicit Rooted matches", layout: clientadd.LayoutRootedV1, explicit: true, bucket: unixfs.LayoutRootedV1, want: clientadd.LayoutRootedV1},
+		{name: "explicit mismatch", layout: clientadd.LayoutRootedV1, explicit: true, bucket: unixfs.LayoutFlatV1, wantErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := bindAddLayoutToBucket(

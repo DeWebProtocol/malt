@@ -310,11 +310,11 @@ mutation adapter. `NewMutationAdapter` and `NewGatewayMutationAdapter` are
 removed. The caller must check construction errors before using the writer.
 
 `unixfs.NewLayout(unixfs.LayoutFlatV1)` and
-`unixfs.NewLayout(unixfs.LayoutHybridV1)` return implementations of the
+`unixfs.NewLayout(unixfs.LayoutRootedV1)` return implementations of the
 application-level `unixfs.Layout` interface. A nil `WriterOptions.Layout`
-preserves the historical `hybrid-v1` behavior. Managed Bucket callers should
-pass the Bucket's persisted layout explicitly; the layout is not encoded in a
-MALT root CID and does not alter Core proof or commitment contracts.
+selects `flat-v1`. Managed Bucket callers should pass the Bucket's persisted
+layout explicitly. The layout is independent of the MALT root CID and does
+not alter Core proof or commitment contracts.
 
 `unixfs.NewStagedPathStatter` constructs the locally verified, lightweight
 projection used when rebuilding an existing staged tree. It verifies typed traversal
@@ -533,15 +533,15 @@ orchestrator and concrete UnixFS planner are implemented; FUSE write
 composition is supplied only by the explicit runtime write-back binding
 described below.
 
-Package `unixfs/planner` plans flat-v1, hybrid-v1, and rooted-v1 updates
+Package `unixfs/planner` plans flat-v1 and rooted-v1 updates
 from bounded complete typed candidates and CID-checked manifests. It verifies
 the exact selected Root and loads directory manifests along affected paths.
 Verified immutable Writers are retained in a bounded per-planner cache; repeated
 plans against the same Root avoid re-downloading and re-importing those states.
-Opened hybrid children must agree with the parent projection. Untouched subtrees
-retain their authenticated bindings without a recursive consistency audit.
+Untouched subtrees retain their authenticated bindings without a recursive
+consistency audit.
 
-Flat planning produces the exact top Prefix candidate; hybrid/rooted planning
+Flat planning produces the exact top Prefix candidate. Rooted planning
 emits changed children before parents. New children inherit the selected
 profile; existing children retain their verified descriptor. Equal shared
 projections reuse one result, while divergent edits copy on write. Canonical
@@ -561,8 +561,9 @@ Package `filesystem/mount` owns the next outer lifecycle boundary. A durable
 `mount.Spec` binds mount ID, dataset, branch, mountpoint, local trust alias,
 cache policy, write policy, optional write layout, encryption epoch, and
 conflict policy. Read-only remains the default and exposes only
-`ReadOnlyFilesystem`. An explicit `write_back` Spec must select `flat-v1` or
-`hybrid-v1` plus `preserve_local`; the manager exposes `WritableFilesystem`
+`ReadOnlyFilesystem`. A `write_back` Spec defaults to `flat-v1` and requires
+`preserve_local`. Use `rooted-v1` for a Rooted Bucket. The write layout must
+match the Bucket metadata. The manager exposes `WritableFilesystem`
 only when its application-facing service creates a session-owned binding from
 that complete normalized Spec and selected accepted View. The manager closes
 the binding only after platform detach is confirmed on mount failure, unmount,
@@ -644,10 +645,10 @@ accepted UnixFS root, and per-dataset/branch Gateway readers. Matching remote
 observations may supply cache revision metadata but never replace the accepted
 root. For `write_back`, it derives one stable state directory from the exact
 dataset and branch, opens the leased staging cache/journal, selects the declared
-flat-v1, hybrid-v1, or rooted-v1 planner, and composes the Gateway block/authentication batch ports
+flat-v1 or rooted-v1 planner, and composes the Gateway block/authentication batch ports
 with an isolated MALT Core Writer and `application.Roots`. The state directory
 also contains an owner-private `layout.json`; it is written durably before any
-replay and binds the dataset, branch, and flat-v1/hybrid-v1 profile. A mismatch
+replay and binds the dataset, branch, and flat-v1/rooted-v1 profile. A mismatch
 fails closed so a frozen request identity cannot be recomputed with different
 application semantics. If composition fails after staging leases are acquired,
 the factory returns a cleanup-only partial binding for manager-owned `Close`
@@ -751,7 +752,7 @@ Native `malt add` and `malt rm` first read the selected Bucket's immutable
 layout, materialize with that implementation, and stage their results
 automatically. `resolve`, `stat`, and `cat` use that same selected layout.
 An explicit `--layout` that disagrees with the Bucket is rejected before content
-work. Without a selected Bucket, content commands default to `hybrid-v1` and
+work. Without a selected Bucket, content commands default to `flat-v1` and
 accept an explicit layout override. `bucket stage` is the explicit bridge for
 candidates materialized by another tool; its base values must have been
 captured before that materialization, and the external tool remains responsible

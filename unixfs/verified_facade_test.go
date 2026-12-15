@@ -135,7 +135,7 @@ func materializeTree(t *testing.T, remote *realRemote, files map[string][]byte, 
 			t.Fatal(err)
 		}
 	}
-	result, err := materializeHybrid(t, remote, remote, root)
+	result, err := materializeFlat(t, remote, remote, root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestVerifiedReaderBindsDirectoryRawAndLargeListPayloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	if dir.Kind != unixfs.StagedKindDirectory || dir.PayloadKind != "raw" ||
-		len(dir.Entries) != 2 || dir.PayloadBinding == nil {
+		len(dir.Entries) != 2 || dir.StorageKind != "raw" || dir.PayloadBinding != nil {
 		t.Fatalf("directory stat = %#v", dir)
 	}
 
@@ -231,7 +231,7 @@ func TestVerifiedReaderBindsDirectoryRawAndLargeListPayloads(t *testing.T) {
 }
 
 func TestStagedPathProjectionRebuildsLayoutsWithoutReadingFilePayloads(t *testing.T) {
-	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutHybridV1, unixfs.LayoutFlatV1} {
+	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		t.Run(string(kind), func(t *testing.T) {
 			remote := newRealRemote(t)
 			rawCID, err := remote.Put(t.Context(), []byte("retained raw payload"))
@@ -269,6 +269,7 @@ func TestStagedPathProjectionRebuildsLayoutsWithoutReadingFilePayloads(t *testin
 				t.Fatal(err)
 			}
 			manifestProjector, err := unixfs.NewStagedPathStatter(unixfs.ReaderOptions{
+				Layout: kind,
 				Remote: remote,
 				Blocks: remote,
 			})
@@ -295,6 +296,7 @@ func TestStagedPathProjectionRebuildsLayoutsWithoutReadingFilePayloads(t *testin
 			counted := &countingBlocks{inner: remote, gets: make(map[string]int)}
 			remote.reads = nil
 			projector, err := unixfs.NewStagedPathStatter(unixfs.ReaderOptions{
+				Layout: kind,
 				Remote: remote,
 				Blocks: counted,
 			})
@@ -428,7 +430,7 @@ func TestVerifiedReaderUsesManifestTypeForMapBackedFile(t *testing.T) {
 	if err := unixfs.SetStagedFile(staged, "report.docx", fileRoot); err != nil {
 		t.Fatal(err)
 	}
-	materialized, err := materializeHybrid(t, remote, remote, staged)
+	materialized, err := materializeFlat(t, remote, remote, staged)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -640,7 +642,7 @@ func TestVerifiedReaderFetchesEachAuthenticatedRangeBlockOnce(t *testing.T) {
 	}
 }
 
-func TestHybridMaterializationRejectsNonCanonicalChild(t *testing.T) {
+func TestFlatMaterializationRejectsNonCanonicalChild(t *testing.T) {
 	payload, err := cid.Parse("bafkqaaa")
 	if err != nil {
 		t.Fatal(err)
@@ -655,8 +657,8 @@ func TestHybridMaterializationRejectsNonCanonicalChild(t *testing.T) {
 				Kind: unixfs.StagedKindFile,
 				Key:  payload,
 			}
-			if _, err := materializeHybrid(t, remote, remote, root); err == nil {
-				t.Fatalf("hybrid materialization accepted non-canonical child %q", name)
+			if _, err := materializeFlat(t, remote, remote, root); err == nil {
+				t.Fatalf("flat materialization accepted non-canonical child %q", name)
 			}
 		})
 	}
@@ -797,7 +799,7 @@ func TestVerifiedReaderRejectsResolveToReadCrossRootSplice(t *testing.T) {
 }
 
 func TestVerifiedWriterRemoveDoesNotReadRetainedFilePayloads(t *testing.T) {
-	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutHybridV1, unixfs.LayoutFlatV1} {
+	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		t.Run(string(kind), func(t *testing.T) {
 			remote := newRealRemote(t)
 			rawCID, err := remote.Put(t.Context(), []byte("retained raw payload"))
@@ -869,7 +871,7 @@ func TestVerifiedWriterRemoveDoesNotReadRetainedFilePayloads(t *testing.T) {
 }
 
 func TestVerifiedWriterRejectsCandidateWithWrongDirectoryProjection(t *testing.T) {
-	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutHybridV1, unixfs.LayoutFlatV1} {
+	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		t.Run(string(kind), func(t *testing.T) {
 			remote := newRealRemote(t)
 			layout, err := unixfs.NewLayout(kind)
@@ -976,6 +978,10 @@ func TestVerifiedWriterAddsDirectoryRawAndStreamedListWithoutTrustingCandidate(t
 	if directory.Accepted || !directory.BaseRoot.Equals(empty.CandidateRoot) {
 		t.Fatalf("directory result = %#v", directory)
 	}
+	docs, err := writer.Stat(t.Context(), directory.CandidateRoot, "docs")
+	if err != nil || docs.StorageKind != "raw" || docs.PayloadBinding != nil {
+		t.Fatalf("default writer did not produce a flat directory: %#v, %v", docs, err)
+	}
 	raw, err := writer.AddFile(t.Context(), directory.CandidateRoot, "docs/readme.txt", []byte("verified raw"))
 	if err != nil {
 		t.Fatal(err)
@@ -1081,7 +1087,7 @@ var _ unixfs.StagedRootWriter = (*countingWriterRemote)(nil)
 var _ unixfs.PositionalPayloadWriter = (*countingWriterRemote)(nil)
 
 func (r *realRemote) CreatePositionalPayload(ctx context.Context, chunks []cid.Cid, payload cid.Cid) (cid.Cid, error) {
-	adapter, err := unixfs.NewAuthenticationAdapter(unixfs.LayoutHybridV1, r, r.engine, maltcid.KZG4096)
+	adapter, err := unixfs.NewAuthenticationAdapter(unixfs.LayoutFlatV1, r, r.engine, maltcid.KZG4096)
 	if err != nil {
 		return cid.Undef, err
 	}
@@ -1096,9 +1102,9 @@ func (r *countingWriterRemote) Authenticate(ctx context.Context, request protoco
 	return r.inner.Authenticate(ctx, request)
 }
 
-func materializeHybrid(t *testing.T, roots unixfs.StagedRootWriter, blocks unixfs.StagedBlockStore, node *unixfs.StagedNode) (*unixfs.StagedMaterializeResult, error) {
+func materializeFlat(t *testing.T, roots unixfs.StagedRootWriter, blocks unixfs.StagedBlockStore, node *unixfs.StagedNode) (*unixfs.StagedMaterializeResult, error) {
 	t.Helper()
-	layout, err := unixfs.NewLayout(unixfs.LayoutHybridV1)
+	layout, err := unixfs.NewLayout(unixfs.LayoutFlatV1)
 	if err != nil {
 		return nil, err
 	}

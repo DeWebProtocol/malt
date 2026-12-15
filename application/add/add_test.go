@@ -25,16 +25,17 @@ func TestNormalizeOptionsAcrossTargets(t *testing.T) {
 		wantDirLayout  string
 		wantErr        bool
 	}{
-		{name: "MALT defaults", wantTarget: TargetMALT, wantLayout: LayoutHybrid},
-		{name: "MALT hybrid", in: Options{Target: TargetMALT, Layout: LayoutHybrid}, wantTarget: TargetMALT, wantLayout: LayoutHybrid},
-		{name: "MALT hybrid-v1", in: Options{Target: TargetMALT, Layout: LayoutHybridV1}, wantTarget: TargetMALT, wantLayout: LayoutHybridV1},
+		{name: "MALT defaults", wantTarget: TargetMALT, wantLayout: LayoutFlatV1},
+		{name: "reject hybrid alias", in: Options{Target: TargetMALT, Layout: "hybrid"}, wantErr: true},
+		{name: "reject hybrid-v1", in: Options{Target: TargetMALT, Layout: "hybrid-v1"}, wantErr: true},
+		{name: "MALT rooted-v1", in: Options{Target: TargetMALT, Layout: LayoutRootedV1}, wantTarget: TargetMALT, wantLayout: LayoutRootedV1},
 		{name: "MALT flat-v1", in: Options{Target: TargetMALT, Layout: LayoutFlatV1}, wantTarget: TargetMALT, wantLayout: LayoutFlatV1},
 		{name: "Merkle DAG defaults", in: Options{Target: "merkledag", Model: ModelUnixFS}, wantTarget: TargetMerkleDAG, wantFileLayout: FileLayoutBalanced, wantDirLayout: DirLayoutAdaptive},
 		{name: "Merkle DAG explicit layouts", in: Options{Target: TargetMerkleDAG, FileLayout: FileLayoutTrickle, DirLayout: DirLayoutHAMT}, wantTarget: TargetMerkleDAG, wantFileLayout: FileLayoutTrickle, wantDirLayout: DirLayoutHAMT},
 		{name: "reject former MALT flat alias", in: Options{Target: TargetMALT, Layout: "flat"}, wantErr: true},
 		{name: "reject former MALT hierarchical alias", in: Options{Target: TargetMALT, Layout: "hierarchical"}, wantErr: true},
 		{name: "reject MALT HAMT", in: Options{Target: TargetMALT, Layout: "hamt"}, wantErr: true},
-		{name: "reject Merkle DAG top-level layout", in: Options{Target: TargetMerkleDAG, Layout: LayoutHybrid}, wantErr: true},
+		{name: "reject Merkle DAG top-level layout", in: Options{Target: TargetMerkleDAG, Layout: LayoutFlatV1}, wantErr: true},
 		{name: "reject unknown target", in: Options{Target: "other"}, wantErr: true},
 	}
 	for _, tt := range tests {
@@ -265,7 +266,7 @@ func TestBuildAddStagingTreePreflightsSymlinkDirectoryBeforeWrite(t *testing.T) 
 	}
 	blocks := &countingAddCAS{inner: casmemory.New()}
 	remote := &countingAddGateway{}
-	if _, err := buildAddStagingTree(t.Context(), blocks, remote, []string{root}, Options{}); err == nil {
+	if _, err := buildAddStagingTree(t.Context(), blocks, remote, []string{root}, Options{Layout: LayoutRootedV1}); err == nil {
 		t.Fatal("buildAddStagingTree accepted invalid entry inside symlink directory")
 	}
 	if blocks.puts != 0 || remote.calls != 0 {
@@ -307,7 +308,7 @@ func TestBuildAddStagingTreePreflightsSymlinkCycleBeforeWrite(t *testing.T) {
 	}
 	blocks := &countingAddCAS{inner: casmemory.New()}
 	remote := &countingAddGateway{}
-	if _, err := buildAddStagingTree(t.Context(), blocks, remote, []string{root}, Options{}); err == nil {
+	if _, err := buildAddStagingTree(t.Context(), blocks, remote, []string{root}, Options{Layout: LayoutRootedV1}); err == nil {
 		t.Fatal("buildAddStagingTree accepted a symlink cycle")
 	}
 	if blocks.puts != 0 || remote.calls != 0 {

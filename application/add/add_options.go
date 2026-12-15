@@ -16,10 +16,8 @@ const (
 
 	addModelUnixFS = "unixfs"
 
-	addLayoutHybrid   = "hybrid"
-	addLayoutHybridV1 = "hybrid-v1"
-	addLayoutRootedV1 = "rooted-v1"
-	addLayoutFlatV1   = "flat-v1"
+	addLayoutRootedV1 = string(unixfs.LayoutRootedV1)
+	addLayoutFlatV1   = string(unixfs.LayoutFlatV1)
 
 	addFileLayoutBalanced = "balanced"
 	addFileLayoutTrickle  = "trickle"
@@ -62,14 +60,14 @@ func normalizeAddBuildOptions(opts addBuildOptions) (addBuildOptions, error) {
 	switch opts.Target {
 	case addTargetMALT:
 		if opts.Layout == "" {
-			opts.Layout = addLayoutHybrid
+			opts.Layout = addLayoutFlatV1
 		}
-		if opts.Layout != addLayoutHybrid && opts.Layout != addLayoutHybridV1 && opts.Layout != addLayoutFlatV1 && opts.Layout != addLayoutRootedV1 {
+		if opts.Layout != addLayoutFlatV1 && opts.Layout != addLayoutRootedV1 {
 			return opts, fmt.Errorf(
 				"unsupported malt unixfs layout %q: supported layouts are %q and %q",
 				opts.Layout,
 				addLayoutFlatV1,
-				addLayoutHybridV1,
+				addLayoutRootedV1,
 			)
 		}
 		if opts.FileLayout != "" || opts.DirLayout != "" {
@@ -95,16 +93,6 @@ func normalizeAddBuildOptions(opts addBuildOptions) (addBuildOptions, error) {
 		return opts, fmt.Errorf("unsupported add target %q", opts.Target)
 	}
 	return opts, nil
-}
-
-func unixFSLayoutKind(raw string) unixfs.LayoutKind {
-	if raw == addLayoutRootedV1 {
-		return unixfs.LayoutRootedV1
-	}
-	if raw == addLayoutFlatV1 {
-		return unixfs.LayoutFlatV1
-	}
-	return unixfs.LayoutHybridV1
 }
 
 func normalizeAddToken(raw string) string {

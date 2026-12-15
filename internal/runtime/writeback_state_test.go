@@ -12,12 +12,23 @@ import (
 
 func TestWritableLayoutStateRejectsDuplicateKeys(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "layout.json")
-	data := []byte(`{"version":1,"dataset_id":"bucket","branch":"main","layout_policy":"flat-v1","layout_policy":"hybrid-v1"}`)
+	data := []byte(`{"version":1,"dataset_id":"bucket","branch":"main","layout_policy":"flat-v1","layout_policy":"rooted-v1"}`)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := readWritableLayoutState(path); err == nil || !strings.Contains(err.Error(), "duplicate JSON object key") {
 		t.Fatalf("duplicate layout key error=%v", err)
+	}
+}
+
+func TestWritableLayoutStateRejectsUnsupportedLayout(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "layout.json")
+	state := writableLayoutState{Version: writableLayoutStateVersion, DatasetID: "bucket", Branch: "main", LayoutPolicy: "hybrid-v1"}
+	if err := writeWritableLayoutState(path, state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readWritableLayoutState(path); err == nil {
+		t.Fatal("accepted an unsupported persisted layout")
 	}
 }
 

@@ -166,9 +166,9 @@ func newPlannerFixture(t *testing.T, layoutKind unixfs.LayoutKind, scheme commit
 	return f
 }
 
-func newSharedHybridFixture(t *testing.T, scheme commitment.Backend) *plannerFixture {
+func newSharedRootedFixture(t *testing.T, scheme commitment.Backend) *plannerFixture {
 	t.Helper()
-	f, creator := newPlannerEnvironment(t, unixfs.LayoutHybridV1, scheme)
+	f, creator := newPlannerEnvironment(t, unixfs.LayoutRootedV1, scheme)
 	empty, err := unixfsmodel.EncodeDirectoryManifest(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -271,7 +271,7 @@ func containsPayload(values []cid.Cid, target cid.Cid) bool {
 
 func TestPlannerComputesVerifiableCandidatesAcrossLayoutsAndBackends(t *testing.T) {
 	for _, backend := range []string{"kzg", "ipa"} {
-		for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
+		for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 			t.Run(backend+"/"+string(layout), func(t *testing.T) {
 				f := newPlannerFixture(t, layout, plannerScheme(t, backend))
 				payload := f.blocks.putRaw(t, []byte("new body"))
@@ -302,7 +302,7 @@ func TestPlannerComputesVerifiableCandidatesAcrossLayoutsAndBackends(t *testing.
 	}
 }
 func TestPlannerRejectsManifestCIDSubstitutionAndCorruptOldManifest(t *testing.T) {
-	f := newPlannerFixture(t, unixfs.LayoutHybridV1, mustKZG(t))
+	f := newPlannerFixture(t, unixfs.LayoutRootedV1, mustKZG(t))
 	p := f.planner(t)
 	operations := plannerOperations(f.root, f.blocks.putRaw(t, []byte("new")))[:1]
 	f.blocks.substitutePut = plannerRawCID(t, []byte("substituted manifest"))
@@ -342,7 +342,7 @@ func TestPlannerRejectsPartialViewIdentityAndUnfrozenOperations(t *testing.T) {
 	}
 }
 func TestPlannerClassifiesEquivalentContentAndCanceledNamespaceAsNoChange(t *testing.T) {
-	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
+	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		t.Run(string(layout), func(t *testing.T) {
 			f := newPlannerFixture(t, layout, mustKZG(t))
 			p := f.planner(t)
@@ -360,11 +360,11 @@ func TestPlannerClassifiesEquivalentContentAndCanceledNamespaceAsNoChange(t *tes
 		})
 	}
 }
-func TestHybridPlannerCopyOnWritesSharedDirectoriesAcrossBackends(t *testing.T) {
+func TestRootedPlannerCopyOnWritesSharedDirectoriesAcrossBackends(t *testing.T) {
 	for _, backend := range []string{"kzg", "ipa"} {
 		for _, equal := range []bool{false, true} {
 			t.Run(fmt.Sprint(backend, "/equal=", equal), func(t *testing.T) {
-				f := newSharedHybridFixture(t, plannerScheme(t, backend))
+				f := newSharedRootedFixture(t, plannerScheme(t, backend))
 				first := f.blocks.putRaw(t, []byte("first alias"))
 				second := f.blocks.putRaw(t, []byte("second alias"))
 				if equal {
@@ -399,7 +399,7 @@ func TestHybridPlannerCopyOnWritesSharedDirectoriesAcrossBackends(t *testing.T) 
 	}
 }
 func TestPlannerSelectsOnlyFinalStagedPayloads(t *testing.T) {
-	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
+	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		t.Run(string(layout), func(t *testing.T) {
 			f := newPlannerFixture(t, layout, mustKZG(t))
 			p := f.planner(t)

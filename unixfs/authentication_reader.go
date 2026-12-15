@@ -56,24 +56,18 @@ func (r *verifiedReader) resolveProjection(ctx context.Context, root cid.Cid, se
 			return cached, nil
 		}
 	}
-	steps := make([][]byte, len(segments))
-	for i, segment := range segments {
-		steps[i] = []byte(segment)
-
-	}
-	if r.layoutKind != LayoutRootedV1 {
-		// Flat and hybrid layouts authenticate one opaque full-path label.
-		steps = [][]byte{}
+	steps := make([][]byte, 0, len(segments)+1)
+	if r.layoutKind == LayoutFlatV1 {
 		if len(segments) > 0 {
-			label := []byte(strings.Join(segments, "/"))
-			if r.layoutKind == LayoutFlatV1 {
-				var err error
-				label, err = unixfsmodel.FlatPathLabel(string(label))
-				if err != nil {
-					return nil, err
-				}
+			label, err := unixfsmodel.FlatPathLabel(strings.Join(segments, "/"))
+			if err != nil {
+				return nil, err
 			}
 			steps = append(steps, label)
+		}
+	} else {
+		for _, segment := range segments {
+			steps = append(steps, []byte(segment))
 		}
 	}
 	if payload {

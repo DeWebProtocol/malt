@@ -33,9 +33,9 @@ var rmCmd = &cobra.Command{
 func init() {
 	catCmd.Flags().Uint64("offset", 0, "range start in bytes (requires --length)")
 	catCmd.Flags().Uint64("length", 0, "range length in bytes (requires --offset)")
-	statCmd.Flags().String("layout", "", "UnixFS layout override (defaults to the selected Bucket layout, or hybrid-v1 without a Bucket)")
-	catCmd.Flags().String("layout", "", "UnixFS layout override (defaults to the selected Bucket layout, or hybrid-v1 without a Bucket)")
-	rmCmd.Flags().String("layout", "", "UnixFS layout override (defaults to the selected Bucket layout, or hybrid-v1 without a Bucket)")
+	statCmd.Flags().String("layout", "", "UnixFS layout override (defaults to the selected Bucket layout, or flat-v1 without a Bucket)")
+	catCmd.Flags().String("layout", "", "UnixFS layout override (defaults to the selected Bucket layout, or flat-v1 without a Bucket)")
+	rmCmd.Flags().String("layout", "", "UnixFS layout override (defaults to the selected Bucket layout, or flat-v1 without a Bucket)")
 	rootCmd.AddCommand(statCmd, catCmd, rmCmd)
 }
 

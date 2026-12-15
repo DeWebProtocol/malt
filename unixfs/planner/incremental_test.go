@@ -21,7 +21,7 @@ func (s *countingCandidateSource) AuthenticationCandidate(ctx context.Context, r
 }
 
 func TestPrepareLoadsAffectedDirectoriesAndRetainsVerifiedWriters(t *testing.T) {
-	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
+	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		t.Run(string(layout), func(t *testing.T) {
 			f, creator := newPlannerEnvironment(t, layout, plannerScheme(t, "ipa"))
 			payload := f.blocks.putRaw(t, []byte("old"))
@@ -84,7 +84,7 @@ func TestPrepareLoadsAffectedDirectoriesAndRetainsVerifiedWriters(t *testing.T) 
 
 func TestPrepareAllowsRepeatedAncestorManifests(t *testing.T) {
 	for _, backend := range []string{"kzg", "ipa"} {
-		for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
+		for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 			t.Run(backend+"/"+string(layout), func(t *testing.T) {
 				f, creator := newPlannerEnvironment(t, layout, plannerScheme(t, backend))
 				before := f.blocks.putRaw(t, []byte("before"))
