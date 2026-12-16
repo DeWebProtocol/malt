@@ -11,8 +11,8 @@ import (
 )
 
 // authenticationBindings is the application projection, before input hashing.
-// Flat directories bind manifest CIDs; hybrid directories bind child Roots and
-// include descendant labels. Rooted directories bind immediate children only.
+// Flat directories bind manifest CIDs and descendant paths. Rooted directories
+// bind immediate children only.
 func authenticationBindings(node *treeNode, layout unixfs.LayoutKind) map[string]cid.Cid {
 	if !node.dirty && node.retained != nil {
 		return node.retained
@@ -24,7 +24,7 @@ func authenticationBindings(node *treeNode, layout unixfs.LayoutKind) map[string
 			Name: name, Directory: child.kind == model.DirectoryEntryTypeDir,
 			Root: child.key, Manifest: child.manifest,
 		}
-		if projected.Directory && layout != unixfs.LayoutRootedV1 {
+		if projected.Directory && layout == unixfs.LayoutFlatV1 {
 			projected.Descendants = authenticationBindings(child, layout)
 		}
 		children = append(children, projected)

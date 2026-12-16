@@ -129,7 +129,8 @@ func materializeSymlinkDirectoryBoundary(ctx context.Context, remote projectionW
 	if err != nil {
 		return cid.Undef, 0, 0, nil, 0, err
 	}
-	mat, err := materializeDirectory(ctx, remote, casClient, staged, unixfs.LayoutHybridV1)
+	// Only Rooted accepts directory symlinks as independent Map boundaries.
+	mat, err := materializeDirectory(ctx, remote, casClient, staged, unixfs.LayoutRootedV1)
 	if err != nil {
 		return cid.Undef, 0, 0, nil, 0, err
 	}
@@ -421,7 +422,7 @@ func preflightMountedInputs(mounted []addMountedInput, layout string, ignoreOpts
 		}
 		if item.Input.Info.IsDir() {
 			if item.Input.Symlink {
-				if layout == addLayoutFlatV1 {
+				if layout != addLayoutRootedV1 {
 					return fmt.Errorf("flat-v1 layout does not support directory symlink input %q", item.Input.Original)
 				}
 				if err := preflightHierarchicalDirectory(item.Input.AbsPath, "", nil); err != nil {
@@ -503,7 +504,7 @@ func preflightDirectoryInput(item addMountedInput, layout string, ignoreOpts add
 				return fmt.Errorf("stat symlink target %s: %w", current, err)
 			}
 			if info.IsDir() {
-				if layout == addLayoutFlatV1 {
+				if layout != addLayoutRootedV1 {
 					return fmt.Errorf("flat-v1 layout does not support directory symlink %q", current)
 				}
 				return preflightHierarchicalDirectory(current, "", nil)

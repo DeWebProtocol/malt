@@ -37,7 +37,7 @@ func (c *Client) ApplyCandidate(ctx context.Context, request nodeapi.ApplyReques
 		return nil, err
 	}
 	value, err := c.PushBucket(ctx, BucketPushRequest{
-		PushID: request.OperationID, Branch: request.Branch,
+		SignedCommit: request.SignedCommit, PushID: request.OperationID, Branch: request.Branch,
 		BaseCommit: request.BaseCommit, BaseRoot: request.BaseRoot,
 		CandidateRoot: request.CandidateRoot, BaseRevision: request.BaseRevision,
 		ChangeSetCID: request.ChangeSetCID, Message: request.Message, MergePolicy: request.MergePolicy,
@@ -65,7 +65,7 @@ func observedHeadFromBucketRef(value BucketRef) nodeapi.ObservedHead {
 
 func commitFromBucketCommit(value BucketCommit) nodeapi.Commit {
 	return nodeapi.Commit{
-		ID: value.ID, DatasetID: value.BucketID, Root: value.Root,
+		CommitSignature: value.CommitSignature, ID: value.ID, DatasetID: value.BucketID, Root: value.Root,
 		Parents: append([]string(nil), value.Parents...), BaseRoot: value.BaseRoot,
 		Author: value.Author, Credential: value.Credential,
 		ChangeSetCID: value.ChangeSetCID, Message: value.Message, CreatedAt: value.CreatedAt,

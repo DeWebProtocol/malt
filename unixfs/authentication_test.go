@@ -50,7 +50,7 @@ func (r *realRemote) MaterializeAuthentication(ctx context.Context, c protocol.A
 	return root, nil
 }
 func TestTypedUnixFSWritesReadsAndPreservesHistory(t *testing.T) {
-	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
+	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		t.Run(string(kind), func(t *testing.T) { testTypedUnixFSWritesReadsAndPreservesHistory(t, kind) })
 	}
 }
@@ -80,6 +80,13 @@ func testTypedUnixFSWritesReadsAndPreservesHistory(t *testing.T, kind unixfs.Lay
 	}
 	if file.Accepted {
 		t.Fatal("write promoted trusted Root")
+	}
+	directoryStat, err := writer.Stat(t.Context(), file.CandidateRoot, "nested")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if (directoryStat.PayloadBinding != nil) != (kind == unixfs.LayoutRootedV1) {
+		t.Fatalf("directory payload binding differs from %s layout", kind)
 	}
 	result, err := writer.ReadFileRange(t.Context(), file.CandidateRoot, "nested/file", 5, 17)
 	if err != nil {
@@ -221,7 +228,7 @@ func TestRootedPlannerAndExplicitLayoutFilesystemReader(t *testing.T) {
 }
 
 func TestWriterPreservesExistingIPAProfile(t *testing.T) {
-	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
+	for _, kind := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		t.Run(string(kind), func(t *testing.T) {
 			remote := newRealRemote(t)
 			scheme, err := ipa.NewCommitterScheme(ipa.ProfileCompact)

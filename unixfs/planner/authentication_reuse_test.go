@@ -11,7 +11,7 @@ import (
 
 func TestPlannerReusesPersistedDirectoryStates(t *testing.T) {
 	for _, backend := range []string{"kzg", "ipa"} {
-		for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
+		for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 			for _, swap := range []bool{true, false} {
 				name := "converge"
 				if swap {
@@ -86,34 +86,31 @@ func TestPlannerReusesPersistedDirectoryStates(t *testing.T) {
 }
 
 func TestPlannerCanSelectPersistedDirectoryAsFinalRoot(t *testing.T) {
-	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
-		t.Run(string(layout), func(t *testing.T) {
-			f, creator := newPlannerEnvironment(t, layout, plannerScheme(t, "ipa"))
-			payload := f.blocks.putRaw(t, []byte("X"))
-			tree := unixfs.NewStagedDirectory()
-			if err := unixfs.SetStagedFile(tree, "a/file", payload); err != nil {
-				t.Fatal(err)
-			}
-			projection, _ := unixfs.NewLayout(layout)
-			original, err := projection.Materialize(t.Context(), creator, f.blocks, tree)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.root = original.Key
-			child, _ := f.resolve(t, f.root, "a")
-			old := f.candidates[child.KeyString()]
-			ops := []journal.Operation{
-				plannerOperation(f.root, 1, journal.KindRename, "a/file", "file", cid.Undef),
-				plannerOperation(f.root, 2, journal.KindUnlink, "a", "", cid.Undef),
-			}
-			candidates, _, root, err := f.planner(t).Plan(t.Context(), f.root, ops)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.install(t, candidates, root)
-			if !root.Equals(child) || len(candidates) != 1 || !reflect.DeepEqual(candidates[0], old) {
-				t.Fatal("final receipt must name the reused persisted candidate without rewriting its lineage")
-			}
-		})
+	const layout = unixfs.LayoutRootedV1
+	f, creator := newPlannerEnvironment(t, layout, plannerScheme(t, "ipa"))
+	payload := f.blocks.putRaw(t, []byte("X"))
+	tree := unixfs.NewStagedDirectory()
+	if err := unixfs.SetStagedFile(tree, "a/file", payload); err != nil {
+		t.Fatal(err)
+	}
+	projection, _ := unixfs.NewLayout(layout)
+	original, err := projection.Materialize(t.Context(), creator, f.blocks, tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.root = original.Key
+	child, _ := f.resolve(t, f.root, "a")
+	old := f.candidates[child.KeyString()]
+	ops := []journal.Operation{
+		plannerOperation(f.root, 1, journal.KindRename, "a/file", "file", cid.Undef),
+		plannerOperation(f.root, 2, journal.KindUnlink, "a", "", cid.Undef),
+	}
+	candidates, _, root, err := f.planner(t).Plan(t.Context(), f.root, ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.install(t, candidates, root)
+	if !root.Equals(child) || len(candidates) != 1 || !reflect.DeepEqual(candidates[0], old) {
+		t.Fatal("final receipt must name the reused persisted candidate without rewriting its lineage")
 	}
 }

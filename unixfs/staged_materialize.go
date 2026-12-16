@@ -53,7 +53,7 @@ func AddStagedMaterializeStats(dst *StagedMaterializeResult, src *StagedMaterial
 }
 
 // materializeDirectory writes manifests bottom-up. Flat layouts authenticate
-// all paths in the top root; hybrid and rooted layouts also commit child roots.
+// all paths in the top root. Rooted layouts commit each directory independently.
 func materializeDirectory(ctx context.Context, roots StagedRootWriter, blocks StagedBlockStore, node *StagedNode, layout LayoutKind, top bool) (*StagedMaterializeResult, error) {
 	if node == nil || node.Kind != StagedKindDirectory {
 		return nil, fmt.Errorf("directory materialization requires a directory node")
@@ -73,7 +73,7 @@ func materializeDirectory(ctx context.Context, roots StagedRootWriter, blocks St
 	slices.Sort(names)
 	children := make([]DirectoryChild, 0, len(names))
 	entries := make([]unixfsmodel.DirectoryEntry, 0, len(names))
-	stats := &StagedMaterializeResult{}
+	stats := &StagedMaterializeResult{Descendants: make(map[string]cid.Cid, len(names))}
 	for _, name := range names {
 		child := node.Children[name]
 		if child == nil {
@@ -107,12 +107,14 @@ func materializeDirectory(ctx context.Context, roots StagedRootWriter, blocks St
 			return nil, fmt.Errorf("staged child %q has no materialized target", name)
 		}
 		children = append(children, projected)
+		// Summarize all staged paths even if only direct children are authenticated here.
+		stats.Descendants[name] = projected.Root
+		for path, target := range projected.Descendants {
+			stats.Descendants[name+"/"+path] = target
+		}
 		entries = append(entries, unixfsmodel.DirectoryEntry{Name: name, Type: entryType})
 	}
-	// Return complete descendants even for rooted layouts; only the shared
-	// projection decides which of these paths belong to the authenticated map.
-	stats.Descendants = ProjectDirectoryBindings(LayoutHybridV1, children)
-	if layout != LayoutFlatV1 && !node.Changed && base.Defined() {
+	if layout == LayoutRootedV1 && !node.Changed && base.Defined() {
 		stats.Key = base
 		return stats, nil
 	}

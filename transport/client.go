@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/dewebprotocol/malt-client/internal/cas"
+	"github.com/dewebprotocol/malt-client/nodeapi"
 	cid "github.com/ipfs/go-cid"
 )
 
@@ -31,14 +33,22 @@ func (e *Error) Error() string {
 
 // Options configures the public managed-gateway transport.
 type Options struct {
-	BaseURL    string
-	HTTPClient *http.Client
+	// CommitKey supplies a raw Ed25519 key. OpenCommitSigner
+	// selects a different signer (e.g. SSH) on demand. Configure at most
+	// one. By default a Bucket client signs with its own ephemeral key.
+	// Frozen signed pushes can be replayed without the original key.
+	CommitKey        ed25519.PrivateKey
+	OpenCommitSigner func() (nodeapi.CommitSigner, error)
+	BaseURL          string
+	HTTPClient       *http.Client
 	// TenantBearerToken authenticates managed Bucket routes. BucketID selects
 	// the Bucket-scoped native MALT and CAS endpoints. DeviceAuthorizer is the
 	// preferred proof-of-possession alternative for an interactive login.
 	TenantBearerToken string
 	DeviceAuthorizer  DeviceAuthorizer
-	BucketID          string
+	// DeviceName is optional, untrusted display metadata for Bucket pushes.
+	DeviceName string
+	BucketID   string
 	// BucketBranch selects the writable Bucket ref used by head and push
 	// operations. Empty means main. The optional heads/ namespace is retained
 	// when the logical branch name itself starts with heads/.
@@ -67,11 +77,15 @@ const (
 // Client is a thin HTTP transport. It never establishes trust in a returned
 // root, target, ProofList, or payload.
 type Client struct {
+	commitKey             ed25519.PrivateKey
+	openCommitSigner      func() (nodeapi.CommitSigner, error)
+	before                beforeImages
 	baseURL               string
 	http                  *http.Client
 	operatorBearerToken   string
 	tenantBearerToken     string
 	deviceAuthorizer      DeviceAuthorizer
+	deviceName            string
 	bucketID              string
 	bucketBranch          string
 	maxJSONResponseBytes  int64
@@ -95,6 +109,10 @@ func New(opts Options) (*Client, error) {
 	operatorToken := strings.TrimSpace(opts.OperatorBearerToken)
 	if operatorToken != "" && parsed.Scheme != "https" && !isLoopbackGatewayHost(parsed.Hostname()) {
 		return nil, fmt.Errorf("operator bearer token requires HTTPS or a loopback HTTP gateway base URL")
+	}
+	deviceName := strings.TrimSpace(opts.DeviceName)
+	if len(deviceName) > 64 || strings.ContainsAny(deviceName, "\r\n\x00") {
+		return nil, fmt.Errorf("invalid device display name")
 	}
 	tenantToken := strings.TrimSpace(opts.TenantBearerToken)
 	deviceAuthorizer := opts.DeviceAuthorizer
@@ -128,7 +146,25 @@ func New(opts Options) (*Client, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 5 * time.Minute}
 	}
-	return &Client{
+	var commitKey ed25519.PrivateKey
+	if opts.CommitKey != nil {
+		if opts.OpenCommitSigner != nil {
+			return nil, fmt.Errorf("configure either a commit key or a commit signer")
+		}
+		if len(opts.CommitKey) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("invalid commit key")
+		}
+		commitKey = ed25519.NewKeyFromSeed(opts.CommitKey.Seed())
+		if !commitKey.Equal(opts.CommitKey) {
+			return nil, fmt.Errorf("inconsistent commit key")
+		}
+	} else if bucketID != "" && opts.OpenCommitSigner == nil {
+		_, commitKey, err = ed25519.GenerateKey(nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &Client{commitKey: commitKey, openCommitSigner: opts.OpenCommitSigner, deviceName: deviceName,
 		baseURL: baseURL, http: httpClient, operatorBearerToken: operatorToken,
 		tenantBearerToken: tenantToken, deviceAuthorizer: deviceAuthorizer,
 		bucketID: bucketID, bucketBranch: bucketBranch,

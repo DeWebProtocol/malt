@@ -24,7 +24,7 @@ flowchart TD
 | `CAS` | `Put`, `PutWithCodec`, `Get`, `Has` | Immutable bytes and write identities are CID-bound |
 | `BatchCAS` | Ordered `PutBatch`, `HasBatch` | The same CAS semantics; optional batching |
 | `Authentication` | `Authenticate` | Untrusted Core evidence for the caller's exact request |
-| `AuthenticationWriter` | `AuthenticationCandidate`, `MaterializeAuthentication` | Complete candidate transfer for the exact Root |
+| `AuthenticationWriter` | `AuthenticationCandidate`, `MaterializeAuthentication` | Local candidate for the exact Root, delta transport over HTTP |
 | `AuthenticationBatch` | `MaterializeAuthenticationBatch` | Core receipt for the exact dependency-ordered batch |
 | `DatasetBranch` | `DatasetBinding`, `ObserveHead`, `ApplyCandidate` | Untrusted branch observations and explicit publication results |
 
@@ -32,6 +32,22 @@ A successful pointer result is non-nil. Candidate schema validation and Root
 identity checks happen before writes or before returning a candidate. They do
 not replace cryptographic verification of exported state or query evidence.
 Authentication values and receipts use Core's existing `protocol` types.
+
+The HTTP client submits only `r0`, `r1` and `delta` to
+`POST /v1/authentication/updates`. Use `Client.SubmitUpdate` with the selected
+base, locally computed Root and Core delta when those are already available.
+An undefined base is encoded as an empty string for creation. For a batch,
+`POST /v1/authentication/update-batches` carries the transaction ID, expected Core digest and
+ordered per-object triples inside `delta`. The client checks the exact
+Core receipt against its local batch before accepting the acknowledgement.
+
+For callers using the candidate interface, the transport compares original
+bindings with the selected base. A cold `GET /v1/authentication/updates/{root}`
+returns all original bindings as insertions from an empty base. The client
+recomputes the Root before use. Derived node vectors stay local. The cache
+only accelerates diffs and never serves as evidence of remote durability.
+Payload bytes continue to use CAS. Deploy the Gateway update routes before
+upgrading clients. There is no fallback to full candidate uploads.
 
 Services honor context cancellation before effects. CAS `Get` returns
 caller-owned bytes, binds them to the requested CID, and reports missing blocks
@@ -110,3 +126,36 @@ update endpoint, publication permission or portable transition proof. Callers
 across a trust boundary verify returned state/proofs with Core at their selected
 Root. UnixFS owns projection and file encoding; node implementations own durable
 relations and reconstructible caches.
+
+### Signed publication
+
+Every Gateway push carries a client-signed commit. Direct Node API callers
+use `nodeapi.SignApply` for native Ed25519 or `nodeapi.SignApplyWithSigner`
+for an external `nodeapi.CommitSigner`. The HTTP adapter obtains the author
+and merge key from the authenticated Bucket signing-info endpoint. It uses
+`Options.CommitKey` for a stable Ed25519 identity, `Options.OpenCommitSigner`
+for an on-demand signer, or an ephemeral per-client key if both are omitted.
+A signer error stops the push. Bucket sync freezes the signed object alongside
+the pending operation before sending it. A retry of that object needs no
+access to the old signing key. Raw adapter users can call `PrepareCommit` and
+retain the resulting object. The Gateway only signs automatic two-parent
+merges, always using native Ed25519.
+
+`Commit.signingBytes` defines the ordered, byte-length-prefixed UTF-8 fields.
+The signer role, format, public key, original branch selector, push ID, policy
+and base revision are covered by the signature. The ID is `cmt_` followed by
+unpadded base64url of SHA-256 over the signing bytes and binary signature.
+The original selector remains immutable when another ref is created.
+
+- `ed25519` uses a raw Ed25519 public key and signature.
+- `ssh` uses the SSH wire public key and a binary OpenSSH SSHSIG envelope.
+  The initial profile accepts `ssh-ed25519`, SHA-512, an empty reserved
+  field and the `malt-commit` namespace. It can reuse an SSH signing key
+  used with Git. A Git commit signature has a different namespace and payload.
+
+Both formats encode the key and signature as unpadded base64url.
+`nodeapi.SigningKeyID` identifies the underlying Ed25519 key across formats.
+A shared key cannot distinguish physical devices. Login credentials and Bucket
+ACLs govern access. The optional `X-Malt-Device-Name` header is an unsigned
+display hint. Signatures do not promote a trusted Root. The advertised merge
+key has no independent trust anchor unless pinned separately.

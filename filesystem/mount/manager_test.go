@@ -406,7 +406,7 @@ func TestManagerPersistsBeforeMountAndRestoresAfterDaemonRestart(t *testing.T) {
 func TestManagerExposesWritesOnlyForExplicitCapablePolicy(t *testing.T) {
 	writableSpec := testSpec(t, "writable")
 	writableSpec.WritePolicy = WriteBack
-	writableSpec.LayoutPolicy = LayoutHybridV1
+	writableSpec.LayoutPolicy = LayoutRootedV1
 	writableSpec.ConflictPolicy = ConflictPreserveLocal
 	view := testMountView(t, writableSpec)
 	store, err := OpenStore(filepath.Join(t.TempDir(), "mounts.json"))
@@ -460,6 +460,43 @@ func TestManagerExposesWritesOnlyForExplicitCapablePolicy(t *testing.T) {
 	}
 	if _, ok := readOnlyAdapter.lastFilesystem.(WritableFilesystem); ok {
 		t.Fatal("read-only mount received a writable capability")
+	}
+}
+
+func TestManagerCancelsOnlyNewWriteBackLayoutMismatch(t *testing.T) {
+	spec := testSpec(t, "layout")
+	spec.WritePolicy = WriteBack
+	spec.ConflictPolicy = ConflictPreserveLocal
+	store, err := OpenStore(filepath.Join(t.TempDir(), "mounts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	filesystem := &fakeWritableViewFilesystem{fakeViewFilesystem: &fakeViewFilesystem{}, bindErr: ErrLayoutMismatch}
+	adapter := &fakeAdapter{}
+	manager := newTestManager(t, store, adapter, filesystem, testMountView(t, spec))
+	status, err := manager.Mount(t.Context(), spec)
+	if !errors.Is(err, ErrInvalidSpec) || status.Desired || adapter.mountCalls != 0 {
+		t.Fatalf("rejected default layout status=%#v err=%v calls=%d", status, err, adapter.mountCalls)
+	}
+	if _, err := store.Get(spec.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("layout mismatch left a reservation: %v", err)
+	}
+	spec.LayoutPolicy = LayoutRootedV1
+	filesystem.bindErr = nil
+	status, err = manager.Mount(t.Context(), spec)
+	if err != nil || !status.Active || status.Spec != spec || adapter.mountCalls != 1 {
+		t.Fatalf("corrected layout status=%#v err=%v calls=%d", status, err, adapter.mountCalls)
+	}
+	if err := manager.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	filesystem.bindErr = ErrLayoutMismatch
+	restarted := newTestManager(t, store, adapter, filesystem, testMountView(t, spec))
+	if err := restarted.Restore(t.Context()); !errors.Is(err, ErrLayoutMismatch) {
+		t.Fatalf("restore layout mismatch error=%v", err)
+	}
+	if record, err := store.Get(spec.ID); err != nil || !record.Desired || record.Spec != spec {
+		t.Fatalf("restore lost existing reservation=%#v err=%v", record, err)
 	}
 }
 
@@ -564,7 +601,7 @@ func TestManagerRetainsFailedOrIncompletePlatformSessionUntilDetach(t *testing.T
 		t.Run(test.name, func(t *testing.T) {
 			spec := testSpec(t, test.name)
 			spec.WritePolicy = WriteBack
-			spec.LayoutPolicy = LayoutHybridV1
+			spec.LayoutPolicy = LayoutRootedV1
 			spec.ConflictPolicy = ConflictPreserveLocal
 			view := testMountView(t, spec)
 			store, err := OpenStore(filepath.Join(t.TempDir(), "mounts.json"))
@@ -625,7 +662,7 @@ func TestManagerNormalizesTypedNilSessionWithoutLeakingBinding(t *testing.T) {
 func TestManagerRecordsDetachBeforeRetryableBindingClose(t *testing.T) {
 	spec := testSpec(t, "detached-close-retry")
 	spec.WritePolicy = WriteBack
-	spec.LayoutPolicy = LayoutHybridV1
+	spec.LayoutPolicy = LayoutRootedV1
 	spec.ConflictPolicy = ConflictPreserveLocal
 	view := testMountView(t, spec)
 	temporary := errors.New("temporary close failure")
@@ -732,7 +769,7 @@ func TestManagerPersistsUnsupportedWriteBackForRetryWithoutCallingAdapter(t *tes
 func TestManagerClosesWritableBindingOnMountFailureAndSessionExit(t *testing.T) {
 	spec := testSpec(t, "writable-lifetime")
 	spec.WritePolicy = WriteBack
-	spec.LayoutPolicy = LayoutHybridV1
+	spec.LayoutPolicy = LayoutRootedV1
 	spec.ConflictPolicy = ConflictPreserveLocal
 	view := testMountView(t, spec)
 

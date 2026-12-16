@@ -1,6 +1,7 @@
 package transport_test
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,7 +50,12 @@ func TestBucketClientScopesNativeRoutesAndAcceptsConflictResult(t *testing.T) {
 			default:
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			}
+		case "/v1/buckets/bkt_one/signing-info":
+			_ = json.NewEncoder(w).Encode(nodeapi.SigningInfo{Author: "alice", MergeKey: "test"})
 		case "/v1/buckets/bkt_one/push":
+			if name := r.Header.Get("X-Malt-Device-Name"); name != "Test Device" {
+				t.Errorf("device name = %q", name)
+			}
 			if err := json.NewDecoder(r.Body).Decode(&receivedPush); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
@@ -62,11 +68,11 @@ func TestBucketClientScopesNativeRoutesAndAcceptsConflictResult(t *testing.T) {
 			w.WriteHeader(http.StatusConflict)
 			branch := client.BucketRef{
 				BucketID: "bkt_one", Name: "conflicts/alice/conflict_one", Kind: "conflict", State: "open",
-				CommitID: "cmt_candidate", Root: target.String(), Revision: 1, CreatedAt: now, UpdatedAt: now,
+				CommitID: receivedPush.SignedCommit.ID, Root: target.String(), Revision: 1, CreatedAt: now, UpdatedAt: now,
 			}
 			candidate := client.BucketCommit{
-				ID: "cmt_candidate", BucketID: "bkt_one", Root: target.String(), Parents: []string{"cmt_one"},
-				BaseRoot: root.String(), Author: "alice", CreatedAt: now,
+				CommitSignature: receivedPush.SignedCommit.CommitSignature, ID: receivedPush.SignedCommit.ID, BucketID: "bkt_one", Root: target.String(), Parents: []string{"cmt_one"},
+				BaseRoot: root.String(), Author: "alice", CreatedAt: receivedPush.SignedCommit.CreatedAt,
 			}
 			_ = json.NewEncoder(w).Encode(client.BucketPushResult{
 				Status:    "branched",
@@ -83,7 +89,7 @@ func TestBucketClientScopesNativeRoutesAndAcceptsConflictResult(t *testing.T) {
 	}))
 	defer server.Close()
 
-	transport, err := client.New(client.Options{BaseURL: server.URL, TenantBearerToken: "tenant-secret", BucketID: "bkt_one"})
+	transport, err := client.New(client.Options{BaseURL: server.URL, TenantBearerToken: "tenant-secret", BucketID: "bkt_one", DeviceName: "Test Device", CommitKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,12 +152,16 @@ func TestBucketClientPreservesAndStrictlyValidatesLayout(t *testing.T) {
 				valid,
 				{
 					ID: "bkt_two", TenantID: "tenant_one", Name: "Two", State: "active",
-					Role: "reader", CreatedBy: "alice", Layout: client.BucketLayoutHybridV1,
+					Role: "reader", CreatedBy: "alice", Layout: client.BucketLayoutRootedV1,
 				},
 			}})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/buckets/bkt_one":
 			_ = json.NewEncoder(w).Encode(valid)
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/buckets":
+			var request map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request["layout"] != "flat-v1" {
+				t.Errorf("default layout=%q err=%v", request["layout"], err)
+			}
 			_ = json.NewEncoder(w).Encode(valid)
 		default:
 			http.NotFound(w, r)
@@ -168,7 +178,7 @@ func TestBucketClientPreservesAndStrictlyValidatesLayout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listed) != 2 || listed[0].Layout != client.BucketLayoutFlatV1 || listed[1].Layout != client.BucketLayoutHybridV1 {
+	if len(listed) != 2 || listed[0].Layout != client.BucketLayoutFlatV1 || listed[1].Layout != client.BucketLayoutRootedV1 {
 		t.Fatalf("listed Buckets = %#v", listed)
 	}
 	selected, err := transport.GetBucket(t.Context())
@@ -180,7 +190,7 @@ func TestBucketClientPreservesAndStrictlyValidatesLayout(t *testing.T) {
 		t.Fatalf("created Bucket = %#v, err = %v", created, err)
 	}
 
-	for _, layout := range []any{"", "flat", "future-v2", nil} {
+	for _, layout := range []any{"", "flat", "hybrid-v1", "future-v2", nil} {
 		t.Run(fmt.Sprint(layout), func(t *testing.T) {
 			invalidServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				value := map[string]any{
@@ -264,14 +274,16 @@ func TestBucketClientBindsHeadAndPushToExplicitBranch(t *testing.T) {
 						BucketID: "bkt_one", Name: branch.ref, Kind: "explicit", State: "open",
 						Revision: 0, CreatedAt: now, UpdatedAt: now,
 					})
+				case "/v1/buckets/bkt_one/signing-info":
+					_ = json.NewEncoder(w).Encode(nodeapi.SigningInfo{Author: "alice", MergeKey: "test"})
 				case "/v1/buckets/bkt_one/push":
 					if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 						t.Fatal(err)
 					}
 					w.WriteHeader(http.StatusCreated)
 					candidate := client.BucketCommit{
-						ID: "opaque-candidate", BucketID: "bkt_one", Root: candidateRoot.String(),
-						Author: "alice", CreatedAt: now,
+						CommitSignature: request.SignedCommit.CommitSignature, ID: request.SignedCommit.ID, BucketID: "bkt_one", Root: candidateRoot.String(),
+						Author: "alice", CreatedAt: request.SignedCommit.CreatedAt,
 					}
 					_ = json.NewEncoder(w).Encode(client.BucketPushResult{
 						Status: "fast_forward",
@@ -419,7 +431,11 @@ func TestBucketPushRejectsUnboundGatewayResults(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/signing-info") {
+					_ = json.NewEncoder(w).Encode(nodeapi.SigningInfo{Author: "alice", MergeKey: "test"})
+					return
+				}
 				w.WriteHeader(test.status)
 				_ = json.NewEncoder(w).Encode(test.value)
 			}))
@@ -460,6 +476,9 @@ func TestCreateBucketWithLayoutBindsRequestedLayout(t *testing.T) {
 	remote, err := client.New(client.Options{BaseURL: server.URL, TenantBearerToken: "test"})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err = remote.CreateBucketWithLayout(t.Context(), "One", "hybrid-v1"); err == nil {
+		t.Fatal("accepted unsupported Bucket layout")
 	}
 	if _, err = remote.CreateBucketWithLayout(t.Context(), "One", client.BucketLayoutRootedV1); err != nil {
 		t.Fatal(err)

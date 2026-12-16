@@ -48,18 +48,19 @@ type Conflict struct {
 }
 
 type Stash struct {
-	ID            string     `json:"id"`
-	PushID        string     `json:"push_id"`
-	CandidateRoot string     `json:"candidate_root"`
-	Base          Head       `json:"base"`
-	ChangeSetCID  string     `json:"change_set_cid,omitempty"`
-	Message       string     `json:"message,omitempty"`
-	RequestFrozen bool       `json:"request_frozen"`
-	Status        string     `json:"status"`
-	Branch        string     `json:"branch,omitempty"`
-	Conflicts     []Conflict `json:"conflicts,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	SignedCommit  *nodeapi.Commit `json:"signed_commit,omitempty"`
+	ID            string          `json:"id"`
+	PushID        string          `json:"push_id"`
+	CandidateRoot string          `json:"candidate_root"`
+	Base          Head            `json:"base"`
+	ChangeSetCID  string          `json:"change_set_cid,omitempty"`
+	Message       string          `json:"message,omitempty"`
+	RequestFrozen bool            `json:"request_frozen"`
+	Status        string          `json:"status"`
+	Branch        string          `json:"branch,omitempty"`
+	Conflicts     []Conflict      `json:"conflicts,omitempty"`
+	CreatedAt     time.Time       `json:"created_at"`
+	UpdatedAt     time.Time       `json:"updated_at"`
 }
 
 type Workspace struct {
@@ -359,6 +360,41 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 	request, err := nodeapi.NormalizeApplyRequest(s.branch, request)
 	if err != nil {
 		return PushOutcome{}, err
+	}
+	request.SignedCommit = stash.SignedCommit
+	// Persist the envelope before the external effect. If two processes sign
+	// concurrently, both send the first signed object committed under the lock.
+	if signer, ok := s.remote.(interface {
+		PrepareCommit(context.Context, nodeapi.ApplyRequest) (*nodeapi.Commit, error)
+	}); ok && request.SignedCommit == nil {
+		signed, err := signer.PrepareCommit(ctx, request)
+		if err != nil {
+			return PushOutcome{}, err
+		}
+		if signed == nil {
+			return PushOutcome{}, fmt.Errorf("empty signed commit")
+		}
+		if err := nodeapi.VerifyApplyCommit(s.bucketID, signed.Author, request, *signed); err != nil {
+			return PushOutcome{}, err
+		}
+		if err := s.withState(true, func() error {
+			w := s.workspace()
+			for i := range w.Stashes {
+				current := &w.Stashes[i]
+				if current.ID != stash.ID || current.PushID != stash.PushID || current.Status != "pending" {
+					continue
+				}
+				if current.SignedCommit == nil {
+					current.SignedCommit = signed
+				}
+				request.SignedCommit = current.SignedCommit
+				s.state.Workspaces[s.stateKey] = w
+				return nil
+			}
+			return ErrNotStaged
+		}); err != nil {
+			return PushOutcome{}, err
+		}
 	}
 	result, err := s.remote.ApplyCandidate(ctx, request)
 	if err != nil {
@@ -683,6 +719,11 @@ func conflictsFromRemote(values []nodeapi.Conflict) []Conflict {
 func cloneWorkspace(value Workspace) Workspace {
 	value.Stashes = append([]Stash(nil), value.Stashes...)
 	for i := range value.Stashes {
+		if signed := value.Stashes[i].SignedCommit; signed != nil {
+			copy := *signed
+			copy.Parents = append([]string(nil), signed.Parents...)
+			value.Stashes[i].SignedCommit = &copy
+		}
 		value.Stashes[i].Conflicts = append([]Conflict(nil), value.Stashes[i].Conflicts...)
 	}
 	return value

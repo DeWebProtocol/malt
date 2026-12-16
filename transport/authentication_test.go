@@ -76,7 +76,7 @@ func TestAuthenticationTransportPreservesUint64AndRejectsChangedReceipt(t *testi
 				t.Error(err)
 			}
 			writeProofList(t, w, r, wire)
-		case "/v1/authentication/candidates":
+		case "/v1/authentication/updates":
 			_ = json.NewEncoder(w).Encode(map[string]string{"profile": protocol.AuthenticationProfile, "root": "bafkqaaa"})
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)

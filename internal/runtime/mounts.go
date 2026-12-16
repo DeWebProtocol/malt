@@ -100,6 +100,7 @@ type routedFilesystem struct {
 
 type ownedViewFilesystem struct {
 	filesystemmount.ViewFilesystem
+	layout  filesystemmount.LayoutPolicy
 	closeMu sync.Mutex
 	release func() error
 	closed  bool
@@ -262,6 +263,9 @@ func (r *gatewayFilesystemRouter) BindWritable(ctx context.Context, spec filesys
 	if err != nil {
 		return nil, err
 	}
+	if bucket, ok := service.(*ownedViewFilesystem); ok && canonical.LayoutPolicy != bucket.layout {
+		return nil, fmt.Errorf("%w: requested %s, Bucket uses %s", filesystemmount.ErrLayoutMismatch, canonical.LayoutPolicy, bucket.layout)
+	}
 	binding, err := r.bind(ctx, canonical, view, service)
 	if nilInterface(binding) {
 		binding = nil
@@ -357,7 +361,7 @@ func NewMountManager(cfg *clientconfig.Config) (*filesystemmount.Manager, error)
 		if err != nil {
 			return nil, errors.Join(err, blocks.Close())
 		}
-		return &ownedViewFilesystem{ViewFilesystem: service, release: blocks.Close}, nil
+		return &ownedViewFilesystem{ViewFilesystem: service, layout: filesystemmount.LayoutPolicy(layout), release: blocks.Close}, nil
 	}, func(ctx context.Context, spec filesystemmount.Spec, view filesystemservice.View, service filesystemmount.ViewFilesystem) (filesystemmount.WritableBinding, error) {
 		options, err := RequiredGatewayOptions(cfg, spec.DatasetID, spec.Branch)
 		if err != nil {

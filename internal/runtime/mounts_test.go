@@ -225,7 +225,7 @@ func TestGatewayFilesystemRouterBindsOnlyExactWriteBackSpecAndView(t *testing.T)
 	var gotSpec filesystemmount.Spec
 	var gotView filesystemservice.View
 	var gotFilesystem filesystemmount.ViewFilesystem
-	service := &fakeViewFilesystem{id: "verified"}
+	service := &ownedViewFilesystem{ViewFilesystem: &fakeViewFilesystem{id: "verified"}, layout: filesystemmount.LayoutFlatV1}
 	router, err := newGatewayFilesystemRouter(
 		func(string, string) (filesystemmount.ViewFilesystem, error) { return service, nil },
 		func(_ context.Context, spec filesystemmount.Spec, view filesystemservice.View, filesystem filesystemmount.ViewFilesystem) (filesystemmount.WritableBinding, error) {
@@ -237,7 +237,7 @@ func TestGatewayFilesystemRouterBindsOnlyExactWriteBackSpecAndView(t *testing.T)
 		t.Fatal(err)
 	}
 	spec := filesystemmount.Spec{
-		ID: "docs", DatasetID: "bucket", Branch: "main", Mountpoint: "/mnt/docs", TrustAlias: "docs",
+		ID: "docs", DatasetID: "bucket", Branch: "main", Mountpoint: t.TempDir(), TrustAlias: "docs",
 		CachePolicy: filesystemmount.CacheVerified, WritePolicy: filesystemmount.WriteBack,
 		LayoutPolicy: filesystemmount.LayoutFlatV1, ConflictPolicy: filesystemmount.ConflictPreserveLocal,
 	}
@@ -247,6 +247,11 @@ func TestGatewayFilesystemRouterBindsOnlyExactWriteBackSpecAndView(t *testing.T)
 	}
 	if gotSpec != spec || gotView != view || gotFilesystem != service {
 		t.Fatalf("binding inputs spec=%#v view=%#v filesystem=%T", gotSpec, gotView, gotFilesystem)
+	}
+	mismatchedLayout := spec
+	mismatchedLayout.LayoutPolicy = filesystemmount.LayoutRootedV1
+	if _, err := router.BindWritable(t.Context(), mismatchedLayout, view); !errors.Is(err, filesystemmount.ErrLayoutMismatch) {
+		t.Fatalf("layout mismatch error=%v", err)
 	}
 	partial := &runtimeWritableBinding{}
 	partialRouter, err := newGatewayFilesystemRouter(

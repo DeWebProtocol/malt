@@ -94,13 +94,13 @@ func TestStorePersistsExplicitWriteBackPolicy(t *testing.T) {
 	}
 	spec := testSpec(t, "writable")
 	spec.WritePolicy = WriteBack
-	spec.LayoutPolicy = LayoutHybridV1
+	spec.LayoutPolicy = LayoutRootedV1
 	spec.ConflictPolicy = ""
 	record, err := store.PutDesired(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if record.Spec.ConflictPolicy != ConflictPreserveLocal || record.Spec.LayoutPolicy != LayoutHybridV1 {
+	if record.Spec.ConflictPolicy != ConflictPreserveLocal || record.Spec.LayoutPolicy != LayoutRootedV1 {
 		t.Fatalf("normalized write-back policy=%#v", record.Spec)
 	}
 	reopened, err := OpenStore(path)
@@ -115,8 +115,9 @@ func TestStorePersistsExplicitWriteBackPolicy(t *testing.T) {
 	invalid := testSpec(t, "invalid-writable")
 	invalid.WritePolicy = WriteBack
 	invalid.ConflictPolicy = ConflictPreserveLocal
-	if _, err := store.PutDesired(invalid); err == nil {
-		t.Fatal("write-back mount without an explicit layout was accepted")
+	invalid.LayoutPolicy = "hybrid-v1"
+	if _, err := store.PutDesired(invalid); !errors.Is(err, ErrInvalidSpec) {
+		t.Fatalf("unsupported write-back layout error=%v", err)
 	}
 }
 
@@ -127,15 +128,14 @@ func TestStoreAllowsOnlyOneWriteBackMountPerDatasetBranch(t *testing.T) {
 	}
 	first := testSpec(t, "first-writable")
 	first.WritePolicy = WriteBack
-	first.LayoutPolicy = LayoutFlatV1
 	first.ConflictPolicy = ConflictPreserveLocal
-	if _, err := store.PutDesired(first); err != nil {
-		t.Fatal(err)
+	if record, err := store.PutDesired(first); err != nil || record.Spec.LayoutPolicy != LayoutFlatV1 {
+		t.Fatalf("default write-back layout=%q err=%v", record.Spec.LayoutPolicy, err)
 	}
 	second := first
 	second.ID = "second-writable"
 	second.Mountpoint = filepath.Join(t.TempDir(), "second-writable")
-	second.LayoutPolicy = LayoutHybridV1
+	second.LayoutPolicy = LayoutRootedV1
 	second.TrustAlias = "other-local-alias"
 	if _, err := store.PutDesired(second); !errors.Is(err, ErrWritableViewUse) {
 		t.Fatalf("duplicate writable dataset branch error=%v", err)

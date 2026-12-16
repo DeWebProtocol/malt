@@ -71,7 +71,7 @@ func (p *Planner) Prepare(ctx context.Context, base cid.Cid, operations []journa
 		targets := node.retained
 		// Only independent MALT Roots identify authenticated directory contents.
 		// Flat child keys are manifests and can repeat along a valid path.
-		if p.layout != unixfs.LayoutFlatV1 || node.key.Equals(base) {
+		if p.layout == unixfs.LayoutRootedV1 || node.key.Equals(base) {
 			if ancestors[node.key.KeyString()] {
 				return fmt.Errorf("cyclic directory")
 			}
@@ -109,12 +109,6 @@ func (p *Planner) Prepare(ctx context.Context, base cid.Cid, operations []journa
 				}
 				targets[name] = binding.Target
 			}
-			// Hybrid redundant descendant labels must agree when a child is opened.
-			if node.retained != nil && p.layout == unixfs.LayoutHybridV1 {
-				if err := equalBindings(node.retained, targets); err != nil {
-					return err
-				}
-			}
 		}
 		manifest, err := manifests.readManifest(ctx, node.manifest)
 		if err != nil {
@@ -134,14 +128,6 @@ func (p *Planner) Prepare(ctx context.Context, base cid.Cid, operations []journa
 						return fmt.Errorf("flat directory must target its manifest")
 					}
 					child.manifest = target
-				} else {
-					descriptor, _, err := maltcid.ParseRoot(target)
-					if err != nil || descriptor.Layout != maltcid.Map || descriptor.DerivationProfile != uint8(derivation.SHA256) {
-						return fmt.Errorf("directory target differs from selected layout")
-					}
-					knownRoots[target.KeyString()] = true
-				}
-				if p.layout != unixfs.LayoutRootedV1 {
 					child.retained = map[string]cid.Cid{}
 					prefix := entry.Name + "/"
 					for label, value := range targets {
@@ -149,6 +135,12 @@ func (p *Planner) Prepare(ctx context.Context, base cid.Cid, operations []journa
 							child.retained[strings.TrimPrefix(label, prefix)] = value
 						}
 					}
+				} else {
+					descriptor, _, err := maltcid.ParseRoot(target)
+					if err != nil || descriptor.Layout != maltcid.Map || descriptor.DerivationProfile != uint8(derivation.SHA256) {
+						return fmt.Errorf("directory target differs from selected layout")
+					}
+					knownRoots[target.KeyString()] = true
 				}
 				child.load = func() error { return load(child, depth+1, lineage) }
 			case unixfsmodel.DirectoryEntryTypeFile:
@@ -254,18 +246,6 @@ func (p *Planner) Prepare(ctx context.Context, base cid.Cid, operations []journa
 	}
 	plan.Root, plan.Blocks = tree.key, manifests.planned
 	return plan, nil
-}
-
-func equalBindings(want, got map[string]cid.Cid) error {
-	if len(want) != len(got) {
-		return fmt.Errorf("directory descendant projections differ")
-	}
-	for label, value := range want {
-		if !got[label].Equals(value) {
-			return fmt.Errorf("directory descendant projection differs at %q", label)
-		}
-	}
-	return nil
 }
 
 // CandidateSource supplies untrusted complete directory state; the planner

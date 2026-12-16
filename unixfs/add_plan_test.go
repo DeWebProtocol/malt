@@ -85,7 +85,7 @@ func TestOrdinaryAddPreservesHTTPBatchUploads(t *testing.T) {
 }
 
 func TestOrdinaryAddReusesInstalledSiblingRoots(t *testing.T) {
-	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
+	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		for _, swap := range []bool{false, true} {
 			t.Run(string(layout)+map[bool]string{false: "/converge", true: "/swap"}[swap], func(t *testing.T) {
 				remote := addPlanRemote{newRealRemote(t)}

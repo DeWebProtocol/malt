@@ -35,7 +35,7 @@ authentication core:
   publication, uploads only final CID-bound staged bodies referenced by the
   normalized intent, locally computes and verifies a MALT candidate root, and
   records it without accepting it;
-- flat-v1, hybrid-v1, and rooted-v1 UnixFS planning from verified complete
+- flat-v1 and rooted-v1 UnixFS planning from verified complete
   typed candidates, with locally CID-verified manifest reads and writes;
 - a platform-neutral read-only filesystem service pinned to an exact accepted
   dataset view, with verified lazy Positional ranges and proof-revalidated raw cache
@@ -89,7 +89,7 @@ release includes them; build the current runtime from a pinned commit. The [type
 requires coordinated Core/Gateway source and release adoption. An opt-in
 write-back mount creates an additive owner-private `layout.json` beside its
 per-dataset/branch journal and refuses to reuse that state with a different
-flat/hybrid profile; read-only state and older runtime data remain unchanged.
+layout. Unsupported layout identifiers are rejected without migration.
 The checked-in `go.mod` is the dependency source of truth; evaluation campaigns
 must record the exact runtime and dependency revisions they build.
 
@@ -137,6 +137,39 @@ providers are not implemented in this version. Passkeys remain the interactive
 browser account login; they are not exported as an unattended daemon signing
 key.
 
+### Bucket commit signing
+
+`malt signing-key` prints the public key and its ID as JSON. No separate
+key registration is required. A key ID distinguishes signers. Machines
+sharing the same key have the same ID. Login
+or an API token and the Bucket ACL determine the caller's permissions.
+`malt login` includes the OS and architecture in the device name. Use
+`--device-name` for a custom label. The CLI omits the host name.
+
+By default a logged-in client signs commits with its Ed25519 device key.
+For API tokens, the CLI and daemon share an owner-only Ed25519 file at
+`<gateway.credential_path>.commit-key`. The first signature or
+`malt signing-key` creates it. Protect this file as private key material.
+Changing an API token does not rotate the installation key.
+
+To reuse an existing Ed25519 SSH signing key, set `gateway.ssh_signing_key`
+in your local config to an absolute file path. For example, add this field
+to the existing `gateway` object.
+
+```json
+{ "ssh_signing_key": "/home/alice/.ssh/id_ed25519.pub" }
+```
+
+A `.pub` file selects that exact key in `ssh-agent`. Load the private key
+with `ssh-add` and ensure the CLI or daemon can access `SSH_AUTH_SOCK`.
+Windows uses the local OpenSSH agent named pipe by default. An unencrypted
+OpenSSH private key file also works directly. Restrict access to its owner
+(mode `0600` on Unix). Encrypted private keys require the agent. An
+unavailable signing key stops a new push without switching keys. Each SSH
+signature covers MALT commit data in the `malt-commit` namespace.
+
+### Bucket operations
+
 Create and inspect Buckets through the authenticated account:
 
 ```bash
@@ -174,7 +207,7 @@ or as an explicitly opt-in write-back mount with a fixed layout:
   --trust-alias docs --branch main
 ./bin/malt mount add working <bucket-id> /mnt/working \
   --trust-alias docs --branch main \
-  --write-policy write_back --layout hybrid-v1
+  --write-policy write_back --layout flat-v1
 ./bin/malt mount list
 ./bin/malt unmount working
 ```
@@ -185,10 +218,10 @@ conflict failures are reported to the application while the exact local batch
 remains recoverable for retry. Remote success records a candidate root only;
 candidate recording and journal completion are fenced against concurrent
 accepted-root promotion. The mounted accepted view does not advance until an
-explicit local acceptance decision and remount. The dataset/branch state also
-freezes the selected layout, so changing flat-v1 to hybrid-v1 (or vice versa)
-fails closed until an explicit state migration exists. The current whole-file
-staging limit defaults to 256 MiB and is configurable with
+explicit local acceptance decision and remount. Write-back defaults to `flat-v1`.
+Pass `--layout rooted-v1` for a Rooted Bucket. The selected layout must match
+the Bucket metadata and remains fixed for the stored dataset/branch state.
+The whole-file staging limit defaults to 256 MiB and is configurable with
 `filesystem.max_staged_file_bytes`.
 
 ## Encrypted backup and restore
@@ -386,20 +419,17 @@ writes only verified file bytes to stdout. `rm` never changes the accepted root:
 it emits `accepted: false` and, when given an alias, records the result as a
 candidate for a later explicit `root accept` command.
 
-The native MALT target exposes three UnixFS application layouts:
+The native MALT target supports two UnixFS application layouts.
 
 - `flat-v1` stores the root manifest, directory manifests and file targets as
   whole-path label bindings under one Prefix Root.
-- `hybrid-v1` keeps a Prefix Root per directory and retains descendant
-  whole-path bindings in ancestor Roots.
 - `rooted-v1` keeps immediate-child bindings in each directory Prefix Root,
   with explicit component traversal between directories.
 
-`malt add` defaults to `hybrid` (the short spelling of `hybrid-v1`) outside
-managed Bucket mode. With a Bucket selected, add and remove strictly validate
-its persisted layout; an explicit `--layout` must match. Flat bulk add rejects
-followed directory symlinks before uploading blocks because an opaque child
-Root would violate the single-Prefix layout.
+`malt add` defaults to `flat-v1` outside managed Bucket mode. With a Bucket
+selected, add and remove use its persisted layout. An explicit `--layout`
+must match. Flat bulk add rejects directory symlinks before uploading blocks
+because an opaque child Root would violate the single-Prefix layout.
 
 UnixFS file/directory projection comes from each parent's canonical V2
 manifest. A file may target a Prefix Root whose typed system payload selector
@@ -440,13 +470,14 @@ and Merkle DAG reads, records writer results as candidates, and exposes
 candidate promotion only as an explicit call. Its `application/add` package
 owns the CLI-independent ignore, symlink, staging, layout selection, and Merkle
 DAG import workflow used by `malt add`. Package `unixfs` defines the
-application-level `Layout` interface and the `flat-v1`, `hybrid-v1`, and `rooted-v1` identifiers. Layout selection does not change MALT Core codecs,
-proofs, commitments, or canonical graph semantics.
+application-level `Layout` interface and the `flat-v1` and `rooted-v1`
+identifiers. Layout selection does not change MALT Core codecs, proofs,
+commitments, or canonical graph semantics.
 
 Content commands (`resolve`, `stat`, `cat`, and `rm`) share the runtime
 composition root and use the selected Bucket's layout. Without a Bucket they
-default to `hybrid-v1`; `--layout` selects another current layout. An override
-that conflicts with a selected Bucket fails before content work.
+default to `flat-v1`. Use `--layout rooted-v1` to override that default. An
+explicit layout that conflicts with a selected Bucket fails before content work.
 
 Only current pre-release state structures are supported: trust v2, workspace
 v3, and the encrypted UnixFS backup profile. Old schemas and retired fields
@@ -612,10 +643,9 @@ ArcSets without system payloads. Parent rebinding follows application directory
 boundaries; no root-relative descendant aliases are emitted.
 
 Use `malt add --layout rooted-v1`, and select the same layout for `malt stat`,
-`malt cat`, and `malt rm`. Managed Buckets retain their declared layout;
-write-back mounts can select `rooted-v1`. Generic readers identify this schema
-from the authenticated V=0 AA2 descriptor. Flat, hybrid and rooted remain supported application layouts, all using the
-same current typed authentication reader and planner.
+`malt cat`, and `malt rm`. Managed Buckets retain their declared layout.
+Flat and Rooted use the same typed authentication reader and planner. A Root
+CID alone does not specify the UnixFS application layout.
 
 Writers compute and verify complete typed candidates locally, submit children
 before parents, and reject a receipt for any different Root. Filesystem replay

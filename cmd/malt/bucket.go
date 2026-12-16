@@ -204,7 +204,7 @@ var bucketBranchCreateCmd = &cobra.Command{
 }
 
 func init() {
-	bucketCreateCmd.Flags().String("layout", "", "Bucket application layout: flat-v1, hybrid-v1, or rooted-v1")
+	bucketCreateCmd.Flags().String("layout", "", "Bucket application layout: flat-v1 (default) or rooted-v1")
 	bucketStageCmd.Flags().StringVar(&bucketStageBaseCommit, "base-commit", "", "Original base commit ID")
 	bucketStageCmd.Flags().StringVar(&bucketStageBaseRoot, "base-root", "", "Original base root CID")
 	bucketStageCmd.Flags().Uint64Var(&bucketStageBaseRevision, "base-revision", 0, "Original base head revision")
@@ -242,7 +242,7 @@ func prepareBucketCandidate(
 	baseRoot cid.Cid,
 ) (*bucketsync.Service, bucketsync.Head, unixfs.LayoutKind, error) {
 	if remote == nil || strings.TrimSpace(remote.SelectedBucket()) == "" {
-		return nil, bucketsync.Head{}, unixfs.LayoutHybridV1, nil
+		return nil, bucketsync.Head{}, unixfs.LayoutFlatV1, nil
 	}
 	cfg, err := loadRuntimeConfig()
 	if err != nil {

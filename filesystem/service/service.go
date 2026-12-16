@@ -84,7 +84,7 @@ func New(opts Options) (*Service, error) {
 		return nil, fmt.Errorf("filesystem cache requires a local MALT verifier")
 	}
 	if opts.Layout == "" {
-		opts.Layout = unixfs.LayoutHybridV1
+		opts.Layout = unixfs.LayoutFlatV1
 	}
 	layout, err := unixfs.ParseLayoutKind(string(opts.Layout))
 	if err != nil {

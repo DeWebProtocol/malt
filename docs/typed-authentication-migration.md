@@ -10,8 +10,7 @@ UpdateView, semantic intent, client-root bundle, or WASM fallback is used.
 ## Reads and application layouts
 
 Flat-v1 uses one complete-path label and may target a payload or
-manifest directly. Hybrid-v1 preserves its flattened relations plus directory
-Roots. Rooted-v1 uses explicit directory-name steps. If the selected
+manifest directly. Rooted-v1 uses explicit directory-name steps. If the selected
 target remains a Prefix Root, a content read explicitly authenticates its
 ordinary `@payload` label. All directory layouts use public SHA256 derivation
 (profile 4); ReaderOptions and filesystem service options carry the application
@@ -39,7 +38,7 @@ The UnixFS planner imports bounded complete candidates along affected paths,
 retains verified immutable Writers, checks original labels and opened manifest
 CIDs, applies ordered intent, and computes children before parents. It returns
 a local `writeplan.Plan`; manifest uploads occur only during persistence.
-Shared directories support copy-on-write changes. Flat/hybrid/rooted
+Shared directories support copy-on-write changes. Flat and Rooted
 planning, unchanged-subtree reuse, batching, and no-change completion remain.
 Only final staged payloads referenced by the resulting plan are uploaded.
 

@@ -37,21 +37,25 @@ func TestMountCommandsExposeDaemonControlContract(t *testing.T) {
 }
 
 func TestMountSpecWithWriteBackPolicy(t *testing.T) {
+	mountpoint := t.TempDir()
 	spec, err := mountSpecWithPolicy(
-		"docs", "bucket-one", "/mnt/docs", "main", "accepted-docs", 0,
-		"write_back", "hybrid-v1",
+		"docs", "bucket-one", mountpoint, "main", "accepted-docs", 0,
+		"write_back", "rooted-v1",
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if spec.WritePolicy != filesystemmount.WriteBack || spec.LayoutPolicy != filesystemmount.LayoutHybridV1 ||
+	if spec.WritePolicy != filesystemmount.WriteBack || spec.LayoutPolicy != filesystemmount.LayoutRootedV1 ||
 		spec.ConflictPolicy != filesystemmount.ConflictPreserveLocal {
 		t.Fatalf("write-back mount policies=%#v", spec)
 	}
-	if _, err := mountSpecWithPolicy("docs", "bucket", "/mnt/docs", "main", "docs", 0, "write_back", ""); !errors.Is(err, filesystemmount.ErrInvalidSpec) {
-		t.Fatalf("missing write-back layout error=%v", err)
+	if got, err := mountSpecWithPolicy("docs", "bucket", mountpoint, "main", "docs", 0, "write_back", ""); err != nil || got.LayoutPolicy != filesystemmount.LayoutFlatV1 {
+		t.Fatalf("default write-back layout=%q error=%v", got.LayoutPolicy, err)
 	}
-	if _, err := mountSpecWithPolicy("docs", "bucket", "/mnt/docs", "main", "docs", 0, "read_only", "flat-v1"); err == nil {
+	if _, err := mountSpecWithPolicy("docs", "bucket", mountpoint, "main", "docs", 0, "write_back", "hybrid-v1"); !errors.Is(err, filesystemmount.ErrInvalidSpec) {
+		t.Fatalf("unsupported write-back layout error=%v", err)
+	}
+	if _, err := mountSpecWithPolicy("docs", "bucket", mountpoint, "main", "docs", 0, "read_only", "flat-v1"); err == nil {
 		t.Fatal("read-only mount accepted a write layout")
 	}
 }

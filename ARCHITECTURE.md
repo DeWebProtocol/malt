@@ -70,15 +70,14 @@ Application separators are parsed here. MALT core receives typed segment
 arrays and resolves canonical arcs; HTTP uses JSON arrays rather than assigning
 core semantics to `/`, `.`, or `[]`.
 
-Native UnixFS supports `flat-v1`, `hybrid-v1`, and `rooted-v1`. Flat authenticates
-all paths at the top Root; hybrid also retains child Roots and descendant labels;
-rooted authenticates immediate children at each directory.
+Native UnixFS supports `flat-v1` (default) and `rooted-v1`. Flat authenticates
+all paths at the top Root. Rooted authenticates immediate children at each
+directory. Managed Bucket metadata determines the layout for that Bucket.
 
 `unixfs/planner.Prepare` opens only directories needed by ordered filesystem
 intent. It retains verified immutable Core Writers by exact Root in a per-planner
-LRU bounded to 64 Roots and a conservative 64 MiB charge. A touched child must
-agree with its parent's redundant hybrid projection. Untouched subtrees retain
-their authenticated bindings; they are not recursively audited by a local edit.
+LRU bounded to 64 Roots and a conservative 64 MiB charge. Untouched subtrees retain
+their authenticated bindings without a recursive audit during a local edit.
 Candidate export remains complete under the current Core wire contract.
 
 `writeplan` collects local blocks, ordered candidates, base/final Roots and,
@@ -293,7 +292,7 @@ profile; it does not change MALT Core or the existing plaintext semantics of
 - `application/backup`: encrypted MALT-native filesystem, local fingerprint, Bucket
   publication, verified restore, history, and automatic scheduling use cases.
 - `application/add`: reusable ignore-aware local-input staging, symlink policy,
-  hybrid MALT materialization, Merkle DAG import, and candidate recording.
+  Flat and Rooted MALT materialization, Merkle DAG import, and candidate recording.
 - `application/writeback`: transport-neutral replay over an exact leased
   staging batch. It verifies payload-store CIDs, obtains a bounded verified
   typed candidate graph, delegates only canonical intent planning, verifies the
@@ -339,8 +338,8 @@ profile; it does not change MALT Core or the existing plaintext semantics of
 - `filesystem/mount`: durable desired/pending-unmount records, restart
   reconciliation, a process-held exclusive manager lease, immutable local-View
   selection, and narrow read-only plus opt-in writable platform contracts. A
-  write-back Spec must select a UnixFS layout and preserve local conflicts, and
-  receives a session-owned writable binding only when the composed application
+  write-back Spec defaults to Flat and preserves local conflicts. It receives
+  a session-owned writable binding only when the composed application
   service implements it. The complete Spec and selected accepted View bind the
   layout, staging state, and trust identity; the registry reserves at most one
   writer per dataset/branch. An adapter that returns a partial session or a
@@ -370,7 +369,7 @@ profile; it does not change MALT Core or the existing plaintext semantics of
   selection, per-dataset Gateway verified readers, non-authoritative cache,
   durable mount lifecycle, and the outer platform adapter. For an explicit
   write-back Spec it also owns the concrete per-dataset/branch binding of
-  staging state, flat/hybrid UnixFS planning, isolated MALT Core Writer state,
+  staging state, Flat and Rooted UnixFS planning, isolated MALT Core Writer state,
   the untrusted Gateway typed candidate transport, and candidate-only trust policy.
   Before replay it durably freezes the selected layout for that state directory;
   remounting the same dataset/branch with a different profile fails closed.
@@ -401,7 +400,7 @@ profile; it does not change MALT Core or the existing plaintext semantics of
   local KZG/IPA Prefix/Positional computation, exact remote-publication checks,
   verified full/range reads, and rooted plaintext materialization; it imports
   no trust or concrete transport package.
-- `unixfs/planner`: flat-v1/hybrid-v1/rooted-v1 filesystem-intent projection over
+- `unixfs/planner`: flat-v1/rooted-v1 filesystem-intent projection over
   verified complete typed candidates. It reconstructs and validates the existing
   manifest/tree projection, applies ordered journal intent, uploads canonical
   manifests with exact returned-CID checks, and emits child-before-parent

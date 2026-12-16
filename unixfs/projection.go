@@ -19,33 +19,28 @@ type DirectoryChild struct {
 }
 
 // ProjectDirectoryBindings is the shared application projection used by both
-// staged materialization and typed mutation planning. Callers validate names,
-// targets, and layout before constructing the projection.
+// staged materialization and typed mutation planning. Callers validate names
+// and targets. An unsupported layout returns nil.
 func ProjectDirectoryBindings(layout LayoutKind, children []DirectoryChild) map[string]cid.Cid {
+	if layout != LayoutFlatV1 && layout != LayoutRootedV1 {
+		return nil
+	}
 	bindings := make(map[string]cid.Cid, len(children))
 	for _, child := range children {
-		target := child.Root
-		if layout == LayoutFlatV1 && child.Directory {
-			target = child.Manifest
+		if layout == LayoutRootedV1 {
+			bindings[child.Name] = child.Root
+			continue
 		}
-		name := child.Name
-		if layout == LayoutFlatV1 {
-			label, _ := model.FlatPathLabel(name)
-			name = string(label)
+		label, _ := model.FlatPathLabel(child.Name)
+		if !child.Directory {
+			bindings[string(label)] = child.Root
+			continue
 		}
-		bindings[name] = target
-		if layout != LayoutRootedV1 && child.Directory {
-			for name, target := range child.Descendants {
-				if layout == LayoutFlatV1 {
-					name = strings.TrimPrefix(name, "/")
-				}
-				label := child.Name + "/" + name
-				if layout == LayoutFlatV1 {
-					encoded, _ := model.FlatPathLabel(label)
-					label = string(encoded)
-				}
-				bindings[label] = target
-			}
+		bindings[string(label)] = child.Manifest
+		for name, target := range child.Descendants {
+			path := child.Name + "/" + strings.TrimPrefix(name, "/")
+			encoded, _ := model.FlatPathLabel(path)
+			bindings[string(encoded)] = target
 		}
 	}
 	return bindings

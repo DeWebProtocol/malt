@@ -206,7 +206,7 @@ func TestNewGatewayWritableBindingComposesPerDatasetState(t *testing.T) {
 		t.Fatalf("idempotent binding Close = %v, release calls=%d", err, releaseCalls)
 	}
 	differentLayout := spec
-	differentLayout.LayoutPolicy = filesystemmount.LayoutHybridV1
+	differentLayout.LayoutPolicy = filesystemmount.LayoutRootedV1
 	partialReleaseCalls := 0
 	partial, err := newGatewayWritableBinding(t.Context(), gatewayWritableBindingOptions{
 		Spec: differentLayout, View: view, Base: runtimeWritebackBaseFor(t, view.Root), Remote: inertGatewayWritableRemote{},

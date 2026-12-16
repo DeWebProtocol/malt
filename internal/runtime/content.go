@@ -32,7 +32,7 @@ func DatasetLayout(ctx context.Context, remote *transport.Client, requested stri
 		if override != "" {
 			return override, nil
 		}
-		return unixfs.LayoutHybridV1, nil
+		return unixfs.LayoutFlatV1, nil
 	}
 	bucket, err := remote.GetBucket(ctx)
 	if err != nil {

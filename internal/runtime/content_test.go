@@ -12,7 +12,7 @@ import (
 )
 
 func TestDatasetLayoutUsesBucketAndRejectsConflictingOverride(t *testing.T) {
-	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutHybridV1, unixfs.LayoutRootedV1} {
+	for _, layout := range []unixfs.LayoutKind{unixfs.LayoutFlatV1, unixfs.LayoutRootedV1} {
 		t.Run(string(layout), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/v1/buckets/one" || r.Header.Get("Authorization") != "Bearer token" {
@@ -54,7 +54,7 @@ func TestUnscopedLayoutDoesNotFetchBucketMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for override, want := range map[string]unixfs.LayoutKind{"": unixfs.LayoutHybridV1, "flat-v1": unixfs.LayoutFlatV1, "rooted-v1": unixfs.LayoutRootedV1} {
+	for override, want := range map[string]unixfs.LayoutKind{"": unixfs.LayoutFlatV1, "flat-v1": unixfs.LayoutFlatV1, "rooted-v1": unixfs.LayoutRootedV1} {
 		got, err := DatasetLayout(t.Context(), remote, override)
 		if err != nil || got != want {
 			t.Fatalf("override %q: layout=%q err=%v", override, got, err)
