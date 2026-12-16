@@ -14,7 +14,7 @@ func TestSignedPushBindsIntentAndMergeParents(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := *r.SignedCommit
-	if c.ID != "cmt_-z5eKe6v_3jy5OpqS-AaqNxmmY0BiN3GEdp7xTfsmWE" {
+	if c.Format != CommitFormatEd25519 || c.ID != "cmt_r7T0DCYY-tZ70PvC6n_ZX-KRJ3g2_MyKPukCUyH84uQ" {
 		t.Fatal(c.ID)
 	}
 	if err := VerifyApplyCommit("bk", "alice", r, c); err != nil {
@@ -22,6 +22,7 @@ func TestSignedPushBindsIntentAndMergeParents(t *testing.T) {
 	}
 	for _, edit := range []func(*Commit){
 		func(c *Commit) { c.ID += "x" }, func(c *Commit) { c.PublicKey += "x" }, func(c *Commit) { c.Signature += "x" },
+		func(c *Commit) { c.Format = "" }, func(c *Commit) { c.Format = "unsupported" }, func(c *Commit) { c.Format = CommitFormatSSH },
 		func(c *Commit) { c.CreatedAt = c.CreatedAt.Add(time.Millisecond) }, func(c *Commit) { c.Author = "bob" },
 		func(c *Commit) { c.DatasetID = "other" }, func(c *Commit) { c.Root = capabilityCID(t, "other").String() },
 		func(c *Commit) { c.OperationID = "next" }, func(c *Commit) { c.Message = "other" },
@@ -54,5 +55,30 @@ func TestSignedPushBindsIntentAndMergeParents(t *testing.T) {
 	merge.Parents[0], merge.Parents[1] = merge.Parents[1], merge.Parents[0]
 	if VerifyCommit(merge) == nil {
 		t.Fatal("accepted swapped parents")
+	}
+}
+
+func TestApplyResultBindsAuthorEvenWithSharedKey(t *testing.T) {
+	key := ed25519.NewKeyFromSeed(make([]byte, 32))
+	at := time.UnixMilli(1777000123456)
+	req := ApplyRequest{OperationID: "put", CandidateRoot: "bafkqaaa"}
+	sign := func(author string) ApplyRequest {
+		signed, err := SignApply("bk", author, req, at, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signed
+	}
+	alice := sign("alice")
+	c := *alice.SignedCommit
+	result := ApplyResult{Status: "fast_forward", Candidate: c, Commit: c, Head: ObservedHead{
+		DatasetID: "bk", Name: "main", Kind: "main", State: "open",
+		CommitID: c.ID, Root: c.Root, Revision: 1, CreatedAt: at, UpdatedAt: at,
+	}}
+	if err := ValidateApplyResult("bk", alice, result); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateApplyResult("bk", sign("bob"), result); err == nil {
+		t.Fatal("accepted another account's commit signed with the same key")
 	}
 }

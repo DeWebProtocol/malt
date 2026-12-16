@@ -1,6 +1,7 @@
 package nodeapi
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -15,6 +16,7 @@ import (
 // original selector, never the mutable name of a ref pointing at this commit.
 type CommitSignature struct {
 	Signer       string `json:"signer"`
+	Format       string `json:"format"`
 	PublicKey    string `json:"public_key"`
 	Signature    string `json:"signature"`
 	OperationID  string `json:"push_id"`
@@ -26,12 +28,13 @@ type CommitSignature struct {
 type SigningInfo struct {
 	Author   string `json:"author"`
 	MergeKey string `json:"merge_key"`
+	Method   string `json:"method"`
 }
 
 // Each UTF-8 field is prefixed with its byte count (uint32, big endian).
 // This encoding is independent of JSON field order and escaping.
 func (c Commit) signingBytes() ([]byte, error) {
-	fields := []string{"MALT Bucket commit", c.Signer, c.PublicKey, c.DatasetID, c.Author, c.Credential,
+	fields := []string{"MALT Bucket commit", c.Signer, c.Format, c.PublicKey, c.DatasetID, c.Author, c.Credential,
 		strconv.FormatInt(c.CreatedAt.UnixMilli(), 10), c.OperationID, c.Branch, strconv.FormatUint(c.BaseRevision, 10),
 		c.MergePolicy, c.Root, c.BaseRoot, c.ChangeSetCID, c.Message, strconv.Itoa(len(c.Parents))}
 	var b []byte
@@ -57,45 +60,78 @@ func VerifyCommit(c Commit) error {
 		return err
 	}
 	if c.DatasetID == "" || c.Author == "" || c.CreatedAt.IsZero() || c.CreatedAt.Year() < 1 || c.CreatedAt.Year() > 9999 || c.CreatedAt.Nanosecond()%1e6 != 0 || c.OperationID == "" ||
-		!((c.Signer == "client" && len(c.Parents) <= 1) || (c.Signer == "gateway" && c.Author == "gateway" && len(c.Parents) == 2)) {
+		!((c.Signer == "client" && len(c.Parents) <= 1) ||
+			(c.Signer == "gateway" && c.Author == "gateway" && len(c.Parents) == 2 && c.Format == CommitFormatEd25519)) {
 		return fmt.Errorf("invalid signed commit metadata")
 	}
-	enc := base64.RawURLEncoding.Strict()
-	pk, err := enc.DecodeString(c.PublicKey)
-	if err != nil || len(pk) != ed25519.PublicKeySize || enc.EncodeToString(pk) != c.PublicKey {
-		return fmt.Errorf("invalid commit public key")
+	pk, err := commitPublicKey(c.Format, c.PublicKey)
+	if err != nil {
+		return err
 	}
-	sig, err := enc.DecodeString(c.Signature)
-	if err != nil || len(sig) != ed25519.SignatureSize || enc.EncodeToString(sig) != c.Signature {
-		return fmt.Errorf("invalid commit signature encoding")
+	sig, err := commitSignatureBytes(c.Format, c.Signature)
+	if err != nil {
+		return err
 	}
 	body, err := c.signingBytes()
-	if err != nil || c.ID != commitID(body, sig) || !ed25519.Verify(pk, body, sig) {
+	if err != nil || c.ID != commitID(body, sig) {
 		return fmt.Errorf("invalid commit ID or signature")
 	}
-	return nil
+	return verifySignature(c.Format, pk, body, sig)
 }
 
 // SignCommit signs a fully assembled commit. Publishers must verify its
 // role and request binding independently of the mathematical signature.
 func SignCommit(c Commit, key ed25519.PrivateKey) (Commit, error) {
-	if len(key) != ed25519.PrivateKeySize {
-		return Commit{}, fmt.Errorf("invalid Ed25519 signing key")
+	signer, err := NewEd25519CommitSigner(key)
+	if err != nil {
+		return Commit{}, err
+	}
+	return signCommit(context.Background(), c, signer)
+}
+
+func signCommit(ctx context.Context, c Commit, signer CommitSigner) (Commit, error) {
+	if err := ctx.Err(); err != nil {
+		return Commit{}, err
+	}
+	if signer == nil {
+		return Commit{}, fmt.Errorf("missing commit signer")
 	}
 	c.CreatedAt = c.CreatedAt.UTC().Truncate(time.Millisecond)
-	c.PublicKey = base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey))
+	c.Format, c.PublicKey = signer.CommitPublicKey()
+	if _, err := commitPublicKey(c.Format, c.PublicKey); err != nil {
+		return Commit{}, err
+	}
 	body, err := c.signingBytes()
 	if err != nil {
 		return Commit{}, err
 	}
-	sig := ed25519.Sign(key, body)
+	sig, err := signer.SignCommitBytes(ctx, body)
+	if err != nil {
+		return Commit{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Commit{}, err
+	}
 	c.Signature = base64.RawURLEncoding.EncodeToString(sig)
 	c.ID = commitID(body, sig)
-	return c, VerifyCommit(c)
+	if err := VerifyCommit(c); err != nil {
+		return Commit{}, err
+	}
+	return c, nil
 }
 
 // SignApply signs the normalized request before handing it to a publisher.
 func SignApply(dataset, author string, req ApplyRequest, at time.Time, key ed25519.PrivateKey) (ApplyRequest, error) {
+	signer, err := NewEd25519CommitSigner(key)
+	if err != nil {
+		return ApplyRequest{}, err
+	}
+	return SignApplyWithSigner(context.Background(), dataset, author, req, at, signer)
+}
+
+// SignApplyWithSigner freezes and verifies the client's signature over a
+// normalized publication intent, including its chosen signature format.
+func SignApplyWithSigner(ctx context.Context, dataset, author string, req ApplyRequest, at time.Time, signer CommitSigner) (ApplyRequest, error) {
 	r, err := NormalizeApplyRequest(req.Branch, req)
 	if err != nil {
 		return ApplyRequest{}, err
@@ -106,7 +142,7 @@ func SignApply(dataset, author string, req ApplyRequest, at time.Time, key ed255
 	if r.BaseCommit != "" {
 		c.Parents = []string{r.BaseCommit}
 	}
-	signed, err := SignCommit(c, key)
+	signed, err := signCommit(ctx, c, signer)
 	if err != nil {
 		return ApplyRequest{}, err
 	}

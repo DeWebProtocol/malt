@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -17,6 +16,7 @@ import (
 
 	clientconfig "github.com/dewebprotocol/malt-client/internal/config"
 	"github.com/dewebprotocol/malt-client/internal/deviceauth"
+	localruntime "github.com/dewebprotocol/malt-client/internal/runtime"
 	gatewayclient "github.com/dewebprotocol/malt-client/transport"
 	"github.com/spf13/cobra"
 )
@@ -53,13 +53,7 @@ func runLogin(cmd *cobra.Command, _ []string) error {
 	if err := validateSecureLoginGateway(baseURL); err != nil {
 		return err
 	}
-	deviceName := strings.TrimSpace(loginDevice)
-	if deviceName == "" {
-		deviceName, err = os.Hostname()
-		if err != nil || strings.TrimSpace(deviceName) == "" {
-			deviceName = "MALT runtime"
-		}
-	}
+	deviceName := localruntime.DeviceDisplayName(loginDevice)
 	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return fmt.Errorf("generate device authorization key: %w", err)

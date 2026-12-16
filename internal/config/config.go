@@ -45,6 +45,7 @@ type GatewayConfig struct {
 	BaseURL        string `json:"base_url"`
 	CredentialPath string `json:"credential_path"`
 	APIKey         string `json:"api_key,omitempty"`
+	SSHSigningKey  string `json:"ssh_signing_key,omitempty"`
 	Bucket         string `json:"bucket,omitempty"`
 }
 
@@ -250,6 +251,9 @@ func (c *Config) applyDefaults() {
 func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Gateway.BaseURL) == "" || strings.TrimSpace(c.Gateway.CredentialPath) == "" {
 		return fmt.Errorf("gateway base URL and device credential path are required")
+	}
+	if key := c.Gateway.SSHSigningKey; key != "" && !filepath.IsAbs(key) {
+		return fmt.Errorf("gateway.ssh_signing_key must be an absolute path")
 	}
 	c.Transport.CASPolicy = strings.ToLower(strings.TrimSpace(c.Transport.CASPolicy))
 	switch c.Transport.CASPolicy {

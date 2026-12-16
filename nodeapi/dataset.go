@@ -195,10 +195,14 @@ func ValidateApplyResult(datasetID string, request ApplyRequest, value ApplyResu
 		return fmt.Errorf("remote returned an invalid final dataset commit: %w", err)
 	}
 	if request.SignedCommit != nil || value.Candidate.Signature != "" || value.Commit.Signature != "" {
-		if request.SignedCommit != nil && request.SignedCommit.PublicKey != value.Candidate.PublicKey {
-			return fmt.Errorf("unexpected candidate signing key")
+		author := value.Candidate.Author
+		if signed := request.SignedCommit; signed != nil {
+			author = signed.Author
+			if signed.Format != value.Candidate.Format || signed.PublicKey != value.Candidate.PublicKey {
+				return fmt.Errorf("unexpected candidate signing key")
+			}
 		}
-		if err := VerifyApplyCommit(datasetID, value.Candidate.Author, request, value.Candidate); err != nil {
+		if err := VerifyApplyCommit(datasetID, author, request, value.Candidate); err != nil {
 			return err
 		}
 		if err := VerifyCommit(value.Commit); err != nil {

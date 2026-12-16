@@ -1,6 +1,7 @@
 package transport_test
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +53,9 @@ func TestBucketClientScopesNativeRoutesAndAcceptsConflictResult(t *testing.T) {
 		case "/v1/buckets/bkt_one/signing-info":
 			_ = json.NewEncoder(w).Encode(nodeapi.SigningInfo{Author: "alice", MergeKey: "test"})
 		case "/v1/buckets/bkt_one/push":
+			if name := r.Header.Get("X-Malt-Device-Name"); name != "Test Device" {
+				t.Errorf("device name = %q", name)
+			}
 			if err := json.NewDecoder(r.Body).Decode(&receivedPush); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
@@ -85,7 +89,7 @@ func TestBucketClientScopesNativeRoutesAndAcceptsConflictResult(t *testing.T) {
 	}))
 	defer server.Close()
 
-	transport, err := client.New(client.Options{BaseURL: server.URL, TenantBearerToken: "tenant-secret", BucketID: "bkt_one"})
+	transport, err := client.New(client.Options{BaseURL: server.URL, TenantBearerToken: "tenant-secret", BucketID: "bkt_one", DeviceName: "Test Device", CommitKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))})
 	if err != nil {
 		t.Fatal(err)
 	}

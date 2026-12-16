@@ -129,21 +129,33 @@ relations and reconstructible caches.
 
 ### Signed publication
 
-Every Gateway push carries a client-signed Ed25519 commit. Direct Node API
-callers normalize the request for the selected branch and call
-`nodeapi.SignApply` with the authenticated subject, creation time and key.
-The HTTP adapter fetches the subject and merge key from the authenticated
-Bucket signing-info endpoint. It signs locally using `Options.CommitKey`
-or an ephemeral per-client key. Bucket sync freezes the signed object with
-the pending operation before sending it, including across restarts. Raw
-adapter users can call `PrepareCommit` and retain the resulting object.
-The Gateway signs only a two-parent automatic merge.
+Every Gateway push carries a client-signed commit. Direct Node API callers
+use `nodeapi.SignApply` for native Ed25519 or `nodeapi.SignApplyWithSigner`
+for an external `nodeapi.CommitSigner`. The HTTP adapter obtains the author
+and merge key from the authenticated Bucket signing-info endpoint. It uses
+`Options.CommitKey` for a stable Ed25519 identity, `Options.OpenCommitSigner`
+for an on-demand signer, or an ephemeral per-client key if both are omitted.
+A signer error stops the push. Bucket sync freezes the signed object alongside
+the pending operation before sending it. A retry of that object needs no
+access to the old signing key. Raw adapter users can call `PrepareCommit` and
+retain the resulting object. The Gateway only signs automatic two-parent
+merges, always using native Ed25519.
 
-`Commit.signingBytes` defines the ordered, length-prefixed UTF-8 fields,
-including the original publication selector, push ID, policy and base revision.
-The ID is `cmt_` followed by unpadded base64url of SHA-256 over the signing
-bytes and raw Ed25519 signature. The original selector remains immutable
-when another ref is created. Signatures do not promote a trusted root.
-A self-contained key verifies the signature, while user identity depends on
-the authenticated session at publication. The advertised merge key has no
-independent trust anchor unless pinned separately.
+`Commit.signingBytes` defines the ordered, byte-length-prefixed UTF-8 fields.
+The signer role, format, public key, original branch selector, push ID, policy
+and base revision are covered by the signature. The ID is `cmt_` followed by
+unpadded base64url of SHA-256 over the signing bytes and binary signature.
+The original selector remains immutable when another ref is created.
+
+- `ed25519` uses a raw Ed25519 public key and signature.
+- `ssh` uses the SSH wire public key and a binary OpenSSH SSHSIG envelope.
+  The initial profile accepts `ssh-ed25519`, SHA-512, an empty reserved
+  field and the `malt-commit` namespace. It can reuse an SSH signing key
+  used with Git. A Git commit signature has a different namespace and payload.
+
+Both formats encode the key and signature as unpadded base64url.
+`nodeapi.SigningKeyID` identifies the underlying Ed25519 key across formats.
+A shared key cannot distinguish physical devices. Login credentials and Bucket
+ACLs govern access. The optional `X-Malt-Device-Name` header is an unsigned
+display hint. Signatures do not promote a trusted Root. The advertised merge
+key has no independent trust anchor unless pinned separately.

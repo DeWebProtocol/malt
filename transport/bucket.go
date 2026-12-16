@@ -250,6 +250,20 @@ func (c *Client) CreateBucketBranch(ctx context.Context, name, fromCommit string
 	return &result, nil
 }
 
+func (c *Client) signApply(ctx context.Context, author string, request nodeapi.ApplyRequest) (nodeapi.ApplyRequest, error) {
+	if err := ctx.Err(); err != nil {
+		return nodeapi.ApplyRequest{}, err
+	}
+	if c.openCommitSigner != nil {
+		signer, err := c.openCommitSigner()
+		if err != nil {
+			return nodeapi.ApplyRequest{}, err
+		}
+		return nodeapi.SignApplyWithSigner(ctx, c.bucketID, author, request, time.Now(), signer)
+	}
+	return nodeapi.SignApply(c.bucketID, author, request, time.Now(), c.commitKey)
+}
+
 // PrepareCommit lets a durable caller freeze a client signature before
 // sending the first push, so recovery needs no access to the old private key.
 func (c *Client) PrepareCommit(ctx context.Context, request nodeapi.ApplyRequest) (*nodeapi.Commit, error) {
@@ -264,7 +278,7 @@ func (c *Client) PrepareCommit(ctx context.Context, request nodeapi.ApplyRequest
 	if err := c.doTenant(ctx, http.MethodGet, c.bucketRoute("/signing-info"), nil, &identity); err != nil {
 		return nil, err
 	}
-	signed, err := nodeapi.SignApply(c.bucketID, identity.Author, normalized, time.Now(), c.commitKey)
+	signed, err := c.signApply(ctx, identity.Author, normalized)
 	return signed.SignedCommit, err
 }
 
@@ -289,7 +303,7 @@ func (c *Client) PushBucket(ctx context.Context, request BucketPushRequest) (*Bu
 	}
 	explicit := request.SignedCommit != nil
 	if !explicit {
-		normalized, err = nodeapi.SignApply(c.bucketID, identity.Author, normalized, time.Now(), c.commitKey)
+		normalized, err = c.signApply(ctx, identity.Author, normalized)
 		if err != nil {
 			return nil, err
 		}
@@ -317,6 +331,9 @@ func (c *Client) PushBucket(ctx context.Context, request BucketPushRequest) (*Bu
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if c.deviceName != "" {
+		req.Header.Set("X-Malt-Device-Name", c.deviceName)
+	}
 	resp, err := c.send(req, true)
 	if err != nil {
 		return nil, err
@@ -339,7 +356,7 @@ func (c *Client) PushBucket(ctx context.Context, request BucketPushRequest) (*Bu
 	if err := nodeapi.ValidateApplyResult(c.bucketID, normalized, applyResultFromBucketPush(result)); err != nil {
 		return nil, err
 	}
-	if result.Candidate.PublicKey != normalized.SignedCommit.PublicKey || (explicit && result.Candidate.ID != normalized.SignedCommit.ID) || result.Candidate.Author != identity.Author || (result.Status == "merged" && result.Commit.PublicKey != identity.MergeKey) {
+	if result.Candidate.Format != normalized.SignedCommit.Format || result.Candidate.PublicKey != normalized.SignedCommit.PublicKey || (explicit && result.Candidate.ID != normalized.SignedCommit.ID) || result.Candidate.Author != identity.Author || (result.Status == "merged" && result.Commit.PublicKey != identity.MergeKey) {
 		return nil, fmt.Errorf("unexpected commit signer")
 	}
 	if err := c.validatePushResult(request, result, resp.StatusCode); err != nil {

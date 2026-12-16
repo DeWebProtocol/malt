@@ -137,6 +137,39 @@ providers are not implemented in this version. Passkeys remain the interactive
 browser account login; they are not exported as an unattended daemon signing
 key.
 
+### Bucket commit signing
+
+`malt signing-key` prints the public key and its ID as JSON. No separate
+key registration is required. A key ID distinguishes signers. Machines
+sharing the same key have the same ID. Login
+or an API token and the Bucket ACL determine the caller's permissions.
+`malt login` includes the OS and architecture in the device name. Use
+`--device-name` for a custom label. The CLI omits the host name.
+
+By default a logged-in client signs commits with its Ed25519 device key.
+For API tokens, the CLI and daemon share an owner-only Ed25519 file at
+`<gateway.credential_path>.commit-key`. The first signature or
+`malt signing-key` creates it. Protect this file as private key material.
+Changing an API token does not rotate the installation key.
+
+To reuse an existing Ed25519 SSH signing key, set `gateway.ssh_signing_key`
+in your local config to an absolute file path. For example, add this field
+to the existing `gateway` object.
+
+```json
+{ "ssh_signing_key": "/home/alice/.ssh/id_ed25519.pub" }
+```
+
+A `.pub` file selects that exact key in `ssh-agent`. Load the private key
+with `ssh-add` and ensure the CLI or daemon can access `SSH_AUTH_SOCK`.
+Windows uses the local OpenSSH agent named pipe by default. An unencrypted
+OpenSSH private key file also works directly. Restrict access to its owner
+(mode `0600` on Unix). Encrypted private keys require the agent. An
+unavailable signing key stops a new push without switching keys. Each SSH
+signature covers MALT commit data in the `malt-commit` namespace.
+
+### Bucket operations
+
 Create and inspect Buckets through the authenticated account:
 
 ```bash

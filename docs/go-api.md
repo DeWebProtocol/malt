@@ -66,6 +66,13 @@ result, err := remote.PushBucket(ctx, transport.BucketPushRequest{
 })
 ```
 
+`Options.CommitKey` selects a stable Ed25519 key. For an SSH signer, set
+`Options.OpenCommitSigner` to a factory returning a `nodeapi.CommitSigner`
+and an error. Use only one option. A Bucket client defaults to a fresh
+in-memory key if neither is set. `Options.DeviceName` supplies an optional
+display label. See [signed publication](node-api.md#signed-publication)
+for supported formats, verification and retries.
+
 Interactive device login uses `Options.DeviceAuthorizer` instead. The
 authorizer adds a fresh proof-of-possession signature after the request body
 and URI are final; `TenantBearerToken` and `DeviceAuthorizer` are mutually

@@ -53,6 +53,7 @@ func TestServicesOwnConfigurationAndPlanCompositionPaths(t *testing.T) {
 	wantProtected := []string{
 		configPath,
 		cfg.Gateway.CredentialPath,
+		cfg.Gateway.CredentialPath + ".commit-key",
 		cfg.Backup.KeyringPath,
 		cfg.Backup.PlansPath,
 		cfg.Backup.HistoryDir,

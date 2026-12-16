@@ -187,9 +187,10 @@ func ProtectedPaths(configPath string, cfg *clientconfig.Config) []string {
 	if cfg == nil {
 		return nil
 	}
-	return []string{
+	paths := []string{
 		filepath.Clean(configPath),
 		cfg.Gateway.CredentialPath,
+		cfg.Gateway.CredentialPath + ".commit-key",
 		cfg.Backup.KeyringPath,
 		cfg.Backup.PlansPath,
 		cfg.Backup.HistoryDir,
@@ -204,6 +205,14 @@ func ProtectedPaths(configPath string, cfg *clientconfig.Config) []string {
 		cfg.Filesystem.WritableStateDir,
 		cfg.Transport.LocalCASDir,
 	}
+	if path := cfg.Gateway.SSHSigningKey; path != "" {
+		paths = append(paths, path)
+		// An agent selector is often stored next to its private key.
+		if private, ok := strings.CutSuffix(path, ".pub"); ok && filepath.Base(path) != ".pub" {
+			paths = append(paths, private)
+		}
+	}
+	return paths
 }
 
 func PlanHistoryPath(cfg *clientconfig.Config, planID string) string {
