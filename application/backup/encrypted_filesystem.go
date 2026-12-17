@@ -12,11 +12,12 @@ import (
 	"github.com/dewebprotocol/malt-client/internal/durablefile"
 	"github.com/dewebprotocol/malt-client/unixfs"
 	encryptedfs "github.com/dewebprotocol/malt-client/unixfs/encrypted"
+	"github.com/dewebprotocol/malt-client/writeplan"
 	"github.com/dewebprotocol/malt-core/maltcid"
 	cid "github.com/ipfs/go-cid"
 )
 
-// PlanFilesystem is the encrypted MALT-native filesystem capability consumed
+// PlanFilesystem is the selected Bucket filesystem capability consumed
 // by backup/sync/restore. It separates local snapshot preparation from remote
 // head observation and never owns accepted-root policy.
 type PlanFilesystem interface {
@@ -35,11 +36,12 @@ type PlanFilesystemSnapshot interface {
 	Close() error
 }
 
-// PlanDataset is an application-layer immutable snapshot of a verified
-// encrypted dataset. The native view remains private so callers cannot forge
-// the verifier seal used by reads or manifest reuse.
+// PlanDataset is an immutable view of a verified Bucket. Each adapter binds
+// restoration to its own verified view. Plain UnixFS derives the local binding
+// from the selected plan and never stores a plan manifest in the Bucket.
 type PlanDataset struct {
 	native      *encryptedfs.DatasetView
+	plain       *plainPlanFilesystem
 	root        cid.Cid
 	manifestCID cid.Cid
 	manifest    encryptedfs.DatasetManifest
@@ -247,6 +249,28 @@ func (s *encryptedPlanSnapshot) BuildDataset(ctx context.Context, request PlanDa
 
 func (s *encryptedPlanSnapshot) Publish(ctx context.Context) error {
 	return s.snapshot.Publish(ctx)
+}
+
+func (s *encryptedPlanSnapshot) Freeze(ctx context.Context, directory string) error {
+	return s.snapshot.Freeze(ctx, directory)
+}
+
+func (f *encryptedPlanFilesystem) PublishFrozen(ctx context.Context, directory string, expected cid.Cid) error {
+	return publishFrozen(ctx, directory, expected, f.blocks, f.graph)
+}
+
+func publishFrozen(ctx context.Context, directory string, expected cid.Cid, blocks writeplan.BlockWriter, graph writeplan.CandidateWriter) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	plan, err := writeplan.Thaw(directory)
+	if err != nil {
+		return err
+	}
+	if !expected.Defined() || !expected.Equals(plan.Root) || len(plan.Candidates) == 0 {
+		return fmt.Errorf("frozen publication does not match the pending candidate")
+	}
+	return plan.Persist(ctx, blocks, graph)
 }
 
 func (s *encryptedPlanSnapshot) Close() error {

@@ -53,7 +53,7 @@ func TestArchiveCLIRequiresPinnedRootAndOnlyReadsSelectedBranch(t *testing.T) {
 	if err := run("--root", root.String(), "--branch", "docs", "plan", directory); err == nil {
 		t.Fatal("accepted a branch override on an existing plan")
 	}
-	if err := run("--root", root.String(), "--bucket", "Documents", "--branch", "docs", "--unixfs", directory); err == nil || !strings.Contains(err.Error(), "differs from") {
+	if err := run("--root", root.String(), "--bucket", "Documents", "--branch", "docs", directory); err == nil || !strings.Contains(err.Error(), "differs from") {
 		t.Fatalf("unexpected Head mismatch result: %v", err)
 	}
 	if got := strings.Join(requests, ","); got != "GET /v1/buckets,GET /v1/buckets/bkt_a/head?branch=docs" {

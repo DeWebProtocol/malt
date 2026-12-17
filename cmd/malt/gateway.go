@@ -27,6 +27,7 @@ func init() {
 	flags.StringVar(&cfg.TokenFile, "token-file", "", "Private owner bearer token file (at least 32 characters)")
 	flags.StringVar(&cfg.BucketID, "bucket", "", "Stable Bucket ID")
 	flags.StringVar(&cfg.Layout, "layout", "flat-v1", "Bucket layout (flat-v1 or rooted-v1)")
+	flags.StringVar(&cfg.Encryption, "encryption", "", "Set e2ee for an end-to-end encrypted Bucket (flat-v1 only); omit for ordinary UnixFS")
 	for _, name := range []string{"data", "token-file", "bucket"} {
 		_ = serve.MarkFlagRequired(name)
 	}

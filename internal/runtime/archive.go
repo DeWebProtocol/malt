@@ -14,8 +14,11 @@ import (
 
 // ArchiveUnixFS pins one selected branch Head before traversing the immutable
 // tree. Branch metadata alone cannot authorize substituting another Root.
-func (s *Services) ArchiveUnixFS(ctx context.Context, cfg *config.Config, bucketID, branch string, root cid.Cid, directory string) (_ string, resultErr error) {
-	opts, err := RequiredGatewayOptions(cfg, bucketID, branch)
+func (s *Services) ArchiveUnixFS(ctx context.Context, cfg *config.Config, binding backup.Plan, root cid.Cid, directory string) (_ string, resultErr error) {
+	if !binding.Plain() {
+		return "", fmt.Errorf("ordinary UnixFS archive requires a plain Bucket")
+	}
+	opts, err := RequiredGatewayOptions(cfg, binding.BucketID, binding.Branch)
 	if err != nil {
 		return "", err
 	}
@@ -30,7 +33,7 @@ func (s *Services) ArchiveUnixFS(ctx context.Context, cfg *config.Config, bucket
 	if !root.Defined() || head.Root != root.String() {
 		return "", fmt.Errorf("archive Root differs from the selected Bucket branch Head")
 	}
-	layout, err := DatasetLayout(ctx, remote, "")
+	layout, err := DatasetLayout(ctx, remote, binding.Layout)
 	if err != nil {
 		return "", err
 	}

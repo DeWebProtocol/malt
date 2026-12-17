@@ -112,6 +112,7 @@ func TestAcceptedObservedRootRecordsObservationNotCandidate(t *testing.T) {
 func TestAcceptedObservedRootIdentifiesMatchingLocalCandidate(t *testing.T) {
 	remoteRoot := cid.MustParse("bafkqaaa")
 	policy := &recordingPlanRootPolicy{acceptedErr: errors.New("no accepted root")}
+	policy.candidates = []recordedPlanCandidate{{alias: "backup:bucket-one:main", candidate: remoteRoot, base: policy.accepted}}
 	service := &PlanService{
 		plan: Plan{ID: "plan-one", Name: "documents", BucketID: "bucket-one", Branch: "main"},
 		sync: &fakeSync{workspace: bucketsync.Workspace{

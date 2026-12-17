@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dewebprotocol/malt-client/internal/bucketbranch"
+	"github.com/dewebprotocol/malt-client/internal/strictjson"
 	"github.com/dewebprotocol/malt-client/nodeapi"
 	cid "github.com/ipfs/go-cid"
 )
@@ -23,21 +25,112 @@ type Identity struct {
 
 type BucketLayout string
 
+type BucketEncryption string
+
 const (
-	BucketLayoutRootedV1 BucketLayout = "rooted-v1"
-	BucketLayoutFlatV1   BucketLayout = "flat-v1"
+	BucketLayoutRootedV1 BucketLayout     = "rooted-v1"
+	BucketLayoutFlatV1   BucketLayout     = "flat-v1"
+	BucketEncryptionE2EE BucketEncryption = "e2ee"
 )
 
+// A missing encryption field is ordinary UnixFS. An explicit null is not
+// a valid format selection and must not silently disable encryption.
+func (e *BucketEncryption) UnmarshalJSON(data []byte) error {
+	var value *string
+	if err := json.Unmarshal(data, &value); err != nil || value == nil {
+		return fmt.Errorf("Bucket encryption must be a string")
+	}
+	*e = BucketEncryption(*value)
+	return nil
+}
+
+// BucketFormat is the immutable content policy selected at Bucket creation.
+type BucketFormat struct {
+	Layout     BucketLayout
+	Encryption BucketEncryption
+}
+
+func (f BucketFormat) validate() error {
+	if f.Layout != BucketLayoutFlatV1 && f.Layout != BucketLayoutRootedV1 {
+		return fmt.Errorf("unsupported Bucket layout %q", f.Layout)
+	}
+	switch f.Encryption {
+	case "":
+	case BucketEncryptionE2EE:
+		if f.Layout != BucketLayoutFlatV1 {
+			return fmt.Errorf("end-to-end encryption requires the flat-v1 Bucket layout")
+		}
+	default:
+		return fmt.Errorf("unsupported Bucket encryption %q", f.Encryption)
+	}
+	return nil
+}
+
 type Bucket struct {
-	ID        string       `json:"id"`
-	TenantID  string       `json:"tenant_id"`
-	Name      string       `json:"name"`
-	State     string       `json:"state"`
-	Role      string       `json:"role"`
-	CreatedBy string       `json:"created_by"`
-	Layout    BucketLayout `json:"layout"`
-	CreatedAt time.Time    `json:"created_at"`
-	UpdatedAt time.Time    `json:"updated_at"`
+	ID         string           `json:"id"`
+	TenantID   string           `json:"tenant_id"`
+	Name       string           `json:"name"`
+	State      string           `json:"state"`
+	Role       string           `json:"role"`
+	CreatedBy  string           `json:"created_by"`
+	Layout     BucketLayout     `json:"layout"`
+	Encryption BucketEncryption `json:"encryption,omitempty"`
+	CreatedAt  time.Time        `json:"created_at"`
+	UpdatedAt  time.Time        `json:"updated_at"`
+}
+
+func (b Bucket) Format() BucketFormat {
+	return BucketFormat{Layout: b.Layout, Encryption: b.Encryption}
+}
+
+// Ignore unrelated service metadata, but reject ambiguous identity or format
+// fields. encoding/json would otherwise accept a last-key-wins downgrade.
+func (b *Bucket) UnmarshalJSON(data []byte) error {
+	if err := strictjson.RejectDuplicateKeys(data); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	for key := range fields {
+		for _, expected := range []string{"id", "layout", "encryption"} {
+			if key != expected && strings.EqualFold(key, expected) {
+				return fmt.Errorf("noncanonical Bucket field %q", key)
+			}
+		}
+	}
+	type wire Bucket
+	var decoded wire
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*b = Bucket(decoded)
+	return nil
+}
+
+// Check once per operation-scoped client, before the first authenticated
+// data request. Opening a local workspace must remain possible offline.
+type bucketFormatGuard struct {
+	mu           sync.Mutex
+	expected     BucketFormat
+	metadataPath string
+	checked      bool
+}
+
+func (g *bucketFormatGuard) check(c *Client, req *http.Request) error {
+	if g == nil || (req.Method == http.MethodGet && req.URL.Path == g.metadataPath) {
+		return nil
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.checked {
+		if _, err := c.GetBucket(req.Context()); err != nil {
+			return fmt.Errorf("verify bound Bucket format: %w", err)
+		}
+		g.checked = true
+	}
+	return nil
 }
 
 type BucketRef struct {
@@ -143,13 +236,21 @@ func (c *Client) CreateBucket(ctx context.Context, name string) (*Bucket, error)
 
 // CreateBucketWithLayout requests Flat when no application layout is selected.
 func (c *Client) CreateBucketWithLayout(ctx context.Context, name string, layout BucketLayout) (*Bucket, error) {
-	if layout == "" {
-		layout = BucketLayoutFlatV1
+	return c.CreateBucketWithFormat(ctx, name, BucketFormat{Layout: layout})
+}
+
+// CreateBucketWithFormat defaults to an unencrypted Flat UnixFS Bucket.
+func (c *Client) CreateBucketWithFormat(ctx context.Context, name string, format BucketFormat) (*Bucket, error) {
+	if format.Layout == "" {
+		format.Layout = BucketLayoutFlatV1
 	}
-	if layout != BucketLayoutFlatV1 && layout != BucketLayoutRootedV1 {
-		return nil, fmt.Errorf("unsupported Bucket layout %q", layout)
+	if err := format.validate(); err != nil {
+		return nil, err
 	}
-	request := map[string]string{"name": name, "layout": string(layout)}
+	request := map[string]string{"name": name, "layout": string(format.Layout)}
+	if format.Encryption != "" {
+		request["encryption"] = string(format.Encryption)
+	}
 	var result Bucket
 	if err := c.doTenant(ctx, http.MethodPost, "/v1/buckets", request, &result); err != nil {
 		return nil, err
@@ -157,8 +258,8 @@ func (c *Client) CreateBucketWithLayout(ctx context.Context, name string, layout
 	if err := validateBucket(result); err != nil {
 		return nil, fmt.Errorf("gateway returned an invalid Bucket: %w", err)
 	}
-	if result.Layout != layout {
-		return nil, fmt.Errorf("gateway changed requested Bucket layout")
+	if result.Format() != format {
+		return nil, fmt.Errorf("gateway changed requested Bucket layout or encryption")
 	}
 	return &result, nil
 }
@@ -177,6 +278,9 @@ func (c *Client) GetBucket(ctx context.Context) (*Bucket, error) {
 	if result.ID != c.bucketID {
 		return nil, fmt.Errorf("gateway returned selected Bucket %q, want %q", result.ID, c.bucketID)
 	}
+	if c.formatGuard != nil && result.Format() != c.formatGuard.expected {
+		return nil, fmt.Errorf("selected Bucket %q layout or encryption differs from local binding", result.ID)
+	}
 	return &result, nil
 }
 
@@ -184,12 +288,7 @@ func validateBucket(value Bucket) error {
 	if value.ID == "" || value.TenantID == "" || value.Name == "" || value.Role == "" {
 		return fmt.Errorf("required metadata is missing")
 	}
-	switch value.Layout {
-	case BucketLayoutFlatV1, BucketLayoutRootedV1:
-		return nil
-	default:
-		return fmt.Errorf("unsupported layout %q", value.Layout)
-	}
+	return value.Format().validate()
 }
 
 func (c *Client) BucketHead(ctx context.Context) (*BucketRef, error) {
@@ -264,22 +363,52 @@ func (c *Client) signApply(ctx context.Context, author string, request nodeapi.A
 	return nodeapi.SignApply(c.bucketID, author, request, time.Now(), c.commitKey)
 }
 
-// PrepareCommit lets a durable caller freeze a client signature before
-// sending the first push, so recovery needs no access to the old private key.
-func (c *Client) PrepareCommit(ctx context.Context, request nodeapi.ApplyRequest) (*nodeapi.Commit, error) {
+func (c *Client) signingInfo(ctx context.Context) (nodeapi.SigningInfo, error) {
+	var identity nodeapi.SigningInfo
+	if err := c.requireSelectedBucket(); err != nil {
+		return identity, err
+	}
+	if err := c.doTenant(ctx, http.MethodGet, c.bucketRoute("/signing-info"), nil, &identity); err != nil {
+		return nodeapi.SigningInfo{}, err
+	}
+	if strings.TrimSpace(identity.Author) == "" || identity.MergeKey == "" {
+		return nodeapi.SigningInfo{}, fmt.Errorf("incomplete signing identity")
+	}
+	return identity, nil
+}
+
+// SigningAuthor looks up the current principal to identify later local commits.
+// This value does not grant access to the Bucket.
+func (c *Client) SigningAuthor(ctx context.Context) (string, error) {
+	identity, err := c.signingInfo(ctx)
+	return identity.Author, err
+}
+
+// PrepareLocalCommit signs offline using a previously observed principal.
+// PushBucket verifies the signed author against the live authenticated identity.
+func (c *Client) PrepareLocalCommit(ctx context.Context, request nodeapi.ApplyRequest, author string) (*nodeapi.Commit, error) {
 	if err := c.requireSelectedBucket(); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(author) == "" {
+		return nil, fmt.Errorf("a signing author is required for a local commit")
 	}
 	normalized, err := nodeapi.NormalizeApplyRequest(c.SelectedBucketBranch(), request)
 	if err != nil {
 		return nil, err
 	}
-	var identity nodeapi.SigningInfo
-	if err := c.doTenant(ctx, http.MethodGet, c.bucketRoute("/signing-info"), nil, &identity); err != nil {
+	signed, err := c.signApply(ctx, author, normalized)
+	return signed.SignedCommit, err
+}
+
+// PrepareCommit lets a durable caller freeze a client signature before
+// sending the first push, so recovery needs no access to the old private key.
+func (c *Client) PrepareCommit(ctx context.Context, request nodeapi.ApplyRequest) (*nodeapi.Commit, error) {
+	author, err := c.SigningAuthor(ctx)
+	if err != nil {
 		return nil, err
 	}
-	signed, err := c.signApply(ctx, identity.Author, normalized)
-	return signed.SignedCommit, err
+	return c.PrepareLocalCommit(ctx, request, author)
 }
 
 func (c *Client) PushBucket(ctx context.Context, request BucketPushRequest) (*BucketPushResult, error) {
@@ -294,12 +423,9 @@ func (c *Client) PushBucket(ctx context.Context, request BucketPushRequest) (*Bu
 	if err != nil {
 		return nil, err
 	}
-	var identity nodeapi.SigningInfo
-	if err := c.doTenant(ctx, http.MethodGet, c.bucketRoute("/signing-info"), nil, &identity); err != nil {
+	identity, err := c.signingInfo(ctx)
+	if err != nil {
 		return nil, err
-	}
-	if identity.Author == "" || identity.MergeKey == "" {
-		return nil, fmt.Errorf("incomplete signing identity")
 	}
 	explicit := request.SignedCommit != nil
 	if !explicit {

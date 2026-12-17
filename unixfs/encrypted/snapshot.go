@@ -106,23 +106,43 @@ func (s *Snapshot) Publish(ctx context.Context) error {
 	if s.published {
 		return nil
 	}
-	// The first publication attempt freezes the local transaction. A failed
-	// attempt may replay these exact objects, but callers cannot append new
-	// blocks or roots that would be omitted by a later retry.
+	plan, err := s.seal()
+	if err != nil {
+		return err
+	}
+	if err := plan.Persist(ctx, s.remoteBlocks, s.remoteGraph); err != nil {
+		return fmt.Errorf("publish encrypted UnixFS snapshot: %w", err)
+	}
+	s.published = true
+	return nil
+}
+
+// Freeze seals the same local objects used by Publish and retains them for
+// later replay. Only ciphertext, public authentication data and CIDs leave
+// the ephemeral snapshot. No plaintext names or encryption keys are persisted.
+func (s *Snapshot) Freeze(ctx context.Context, directory string) error {
+	if s == nil || s.builder == nil {
+		return fmt.Errorf("encrypted UnixFS snapshot is nil")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	plan, err := s.seal()
+	if err != nil {
+		return err
+	}
+	return writeplan.Freeze(ctx, directory, plan)
+}
+
+func (s *Snapshot) seal() (writeplan.Plan, error) {
 	s.sealed = true
 	if len(s.graph.operations) == 0 {
-		return fmt.Errorf("encrypted snapshot has no prepared Root")
+		return writeplan.Plan{}, fmt.Errorf("encrypted snapshot has no prepared Root")
 	}
 	plan := writeplan.Plan{Root: cid.MustParse(s.graph.operations[len(s.graph.operations)-1].Root), Candidates: s.graph.operations}
 	for _, key := range s.blocks.keys {
 		plan.Blocks = append(plan.Blocks, writeplan.Block{CID: key, Read: func(ctx context.Context) ([]byte, error) { return s.blocks.local.Get(ctx, key) }})
 	}
-	if err := plan.Persist(ctx, s.remoteBlocks, s.remoteGraph); err != nil {
-		return fmt.Errorf("publish encrypted UnixFS snapshot: %w", err)
-	}
-
-	s.published = true
-	return nil
+	return plan, nil
 }
 
 type recordingBlocks struct {

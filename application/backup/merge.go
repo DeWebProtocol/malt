@@ -16,11 +16,12 @@ import (
 )
 
 type treeNode struct {
-	Kind   string
-	Mode   fs.FileMode
-	Digest string
-	Link   string
-	Source string
+	Kind     string
+	Mode     fs.FileMode
+	Modified int64
+	Digest   string
+	Link     string
+	Source   string
 }
 
 // mergePlaintextTrees performs a conservative file-level three-way merge.
@@ -28,6 +29,16 @@ type treeNode struct {
 // changes to the same path remain explicit conflicts; line-oriented content
 // merging is deliberately left to the user's chosen merge tool.
 func mergePlaintextTrees(ctx context.Context, base, local, remote, destination string) ([]string, error) {
+	return mergeTrees(ctx, base, local, remote, destination, false)
+}
+
+// mergeForResolution preserves independent edits in the editable checkout.
+// Unresolved paths start with the local version, including local deletions.
+func mergeForResolution(ctx context.Context, base, local, remote, destination string) ([]string, error) {
+	return mergeTrees(ctx, base, local, remote, destination, true)
+}
+
+func mergeTrees(ctx context.Context, base, local, remote, destination string, prepareResolution bool) ([]string, error) {
 	baseNodes, err := scanPlaintextTree(ctx, base)
 	if err != nil {
 		return nil, fmt.Errorf("scan merge base: %w", err)
@@ -51,8 +62,10 @@ func mergePlaintextTrees(ctx context.Context, base, local, remote, destination s
 		paths[path] = struct{}{}
 	}
 	selected := make(map[string]*treeNode, len(paths))
-	var conflicts []string
+	disputed := make(map[string]bool)
+	ordered := make([]string, 0, len(paths))
 	for path := range paths {
+		ordered = append(ordered, path)
 		baseNode := baseNodes[path]
 		localNode := localNodes[path]
 		remoteNode := remoteNodes[path]
@@ -64,44 +77,54 @@ func mergePlaintextTrees(ctx context.Context, base, local, remote, destination s
 		case sameTreeNode(remoteNode, baseNode):
 			selected[path] = localNode
 		default:
-			conflicts = append(conflicts, filepath.ToSlash(path))
+			disputed[path] = true
+			selected[path] = localNode
 		}
 	}
-	sort.Strings(conflicts)
-	if len(conflicts) != 0 {
-		return conflicts, nil
-	}
-	for path, node := range selected {
-		if node == nil {
+
+	// A directory compares equal even when its children differ. A deletion
+	// or type change can therefore orphan a selected child. Propagate these
+	// conflicts up to the outermost missing directory before writing files.
+	// Sorting by path puts each parent before its descendants.
+	sort.Strings(ordered)
+	for i := len(ordered) - 1; i >= 0; i-- {
+		path := ordered[i]
+		if selected[path] == nil && !disputed[path] {
 			continue
 		}
 		parent := filepath.Dir(path)
-		for parent != "." {
-			parentNode, ok := selected[parent]
-			if !ok || parentNode == nil || parentNode.Kind != "dir" {
-				return []string{filepath.ToSlash(path)}, nil
-			}
-			parent = filepath.Dir(parent)
+		if parent != "." && (selected[parent] == nil || selected[parent].Kind != "dir") {
+			disputed[parent] = true
 		}
+	}
+	var conflicts []string
+	keepLocal := make(map[string]bool)
+	for _, path := range ordered {
+		if keepLocal[filepath.Dir(path)] {
+			keepLocal[path] = true
+			selected[path] = localNodes[path]
+			continue
+		}
+		if disputed[path] {
+			conflicts = append(conflicts, filepath.ToSlash(path))
+			selected[path] = localNodes[path]
+			// A structural conflict owns its entire subtree, including
+			// unchanged siblings that a remote deletion would remove.
+			l, r := localNodes[path], remoteNodes[path]
+			keepLocal[path] = l == nil || l.Kind != "dir" || r == nil || r.Kind != "dir"
+		}
+	}
+	sort.Strings(conflicts)
+	if len(conflicts) != 0 && !prepareResolution {
+		return conflicts, nil
 	}
 	if err := os.MkdirAll(destination, 0o700); err != nil {
 		return nil, err
 	}
-	ordered := make([]string, 0, len(selected))
-	for path, node := range selected {
-		if node != nil {
-			ordered = append(ordered, path)
-		}
-	}
-	sort.Slice(ordered, func(i, j int) bool {
-		leftDepth := strings.Count(filepath.ToSlash(ordered[i]), "/")
-		rightDepth := strings.Count(filepath.ToSlash(ordered[j]), "/")
-		if leftDepth != rightDepth {
-			return leftDepth < rightDepth
-		}
-		return ordered[i] < ordered[j]
-	})
 	for _, relative := range ordered {
+		if selected[relative] == nil {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -124,7 +147,7 @@ func mergePlaintextTrees(ctx context.Context, base, local, remote, destination s
 			return nil, fmt.Errorf("unsupported merge node kind %q", node.Kind)
 		}
 	}
-	return nil, nil
+	return conflicts, nil
 }
 
 func scanPlaintextTree(ctx context.Context, root string) (map[string]*treeNode, error) {
@@ -205,7 +228,7 @@ func sameTreeNode(left, right *treeNode) bool {
 		left.Link == right.Link
 }
 
-func samePlaintextTree(ctx context.Context, left, right string) (bool, error) {
+func (s *PlanService) sameWorkingTree(ctx context.Context, left, right string) (bool, error) {
 	leftNodes, err := scanPlaintextTree(ctx, left)
 	if err != nil {
 		return false, err
@@ -218,6 +241,9 @@ func samePlaintextTree(ctx context.Context, left, right string) (bool, error) {
 		return false, nil
 	}
 	for path, leftNode := range leftNodes {
+		if s.plan.Plain() && rightNodes[path] != nil && leftNode.Kind == rightNodes[path].Kind {
+			rightNodes[path].Mode = leftNode.Mode
+		}
 		if !sameTreeNode(leftNode, rightNodes[path]) {
 			return false, nil
 		}
@@ -290,7 +316,7 @@ func scanPlaintextRoot(ctx context.Context, root *os.Root) (map[string]*treeNode
 			if err != nil {
 				return err
 			}
-			node := &treeNode{Mode: info.Mode()}
+			node := &treeNode{Mode: info.Mode(), Modified: info.ModTime().UnixNano()}
 			switch {
 			case info.IsDir():
 				node.Kind = "dir"
@@ -367,6 +393,10 @@ func copyMergeFile(source, target string, mode fs.FileMode) error {
 		return err
 	}
 	defer input.Close()
+	info, err := input.Stat()
+	if err != nil {
+		return err
+	}
 	output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
@@ -379,5 +409,10 @@ func copyMergeFile(source, target string, mode fs.FileMode) error {
 		_ = output.Close()
 		return err
 	}
-	return output.Close()
+	if err := output.Close(); err != nil {
+		return err
+	}
+	// Do not turn unchanged files into metadata edits just by copying
+	// through the conflict workspace.
+	return os.Chtimes(target, info.ModTime(), info.ModTime())
 }

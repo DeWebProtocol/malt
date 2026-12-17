@@ -19,7 +19,7 @@ It owns:
 - IPFS-compatible Merkle DAG UnixFS import as an alternative runtime target;
 - local replay verification for gateway Merkle DAG compatibility reads;
 - application-level payload-byte verification.
-- runtime-side encrypted snapshot creation, restore, and automatic scheduling.
+- indexed local workspaces, signed snapshots, verified checkout, restore and scheduling.
 
 Benchmark process adapters, replay workers, experiment fixtures, accounting,
 plans, suites and provenance belong in `malt-evaluation`. Its adapters exercise
@@ -140,7 +140,7 @@ The dependency direction is deliberate:
 cmd/malt and internal/daemon -> application use cases
 cmd/malt gateway serve -> gateway -> node -> storage / nodeapi / MALT Core
 application -> unixfs / merkledag / trust narrow ports
-application/backup -> bucketsync / unixfs/encrypted / trusted-root narrow ports
+application/backup -> workspace / bucketsync / unixfs / unixfs/encrypted / trusted-root narrow ports
 unixfs     -> MALT core verifier + narrow transport ports
 merkledag  -> CID/link replay + fixed profile transport
 trust      -> accepted/candidate root persistence
@@ -250,7 +250,7 @@ explicit trust decision with a stale in-memory snapshot. Candidate creation
 and acceptance also carry the accepted base root: if that root has advanced,
 the operation fails as stale instead of applying a sibling transition.
 
-The same private HTTP-over-socket control plane accepts manual encrypted backup
+The same private HTTP-over-socket control plane accepts manual backup
 requests and runs configured interval jobs. Manual and scheduled executions
 share one serialized runner. The scheduler reloads configuration and persists
 its last check, attempt, success, error, and candidate result in a `0600` local
@@ -259,10 +259,18 @@ foreground bypass from a concurrent daemon backup. CLI restore remains a
 foreground operation because the caller must explicitly select a trusted root
 and a destination filesystem path.
 
-Before staging, backup persists a local publication journal containing the
-candidate, original base, message, source, and scheduled-job identity. A
-timeout or lost Gateway response therefore restages idempotently and retries
-the frozen Bucket push rather than producing another encrypted snapshot.
+The plan index records the local snapshot, independently of the remote
+tracking ref and accepted Root. After online initialization of the branch,
+commitment profile and signing identity, a client can commit while offline.
+One unpublished commit per plan freezes its payloads, candidate, original
+parent and client signature in local state. A timeout or lost
+Gateway response can replay the same push. The index and pending snapshot
+are private client data. The index includes plaintext path and file metadata
+even for an encrypted Bucket.
+
+Fetching a new ref leaves the edit base unchanged until the corresponding
+version is installed. Checkout journals changed paths, keeps untouched
+files in place and retains displaced originals beside the working directory.
 
 The daemon exposes its management API only over the private socket or pipe.
 Starting the optional Bucket HTTP server leaves that boundary intact. A GUI
@@ -271,7 +279,10 @@ in the runtime.
 
 ## Encrypted filesystem backup boundary
 
-The backup application stores the source tree directly as the runtime-owned
+At bind time the client pins the Bucket layout and encryption. Ordinary Flat
+and Rooted UnixFS map one working directory to the Bucket root. The ordinary
+path uses no backup encryption keys. An explicitly encrypted Flat Bucket
+stores the source tree as the runtime-owned
 `malt.encrypted-unixfs/v1` application profile. Dataset, directory, and file
 nodes are MALT Maps. Their `@payload` bindings authenticate encrypted
 manifests; regular file roots additionally authenticate `@content`, which is a
@@ -318,8 +329,9 @@ profile; it does not change MALT Core or the existing plaintext semantics of
 - `gateway`: single-owner HTTP adapter and loopback server.
 - `application`: reusable trusted-root, UnixFS, and Merkle DAG use cases shared
   by command and daemon adapters.
-- `application/backup`: encrypted MALT-native filesystem, local fingerprint, Bucket
-  publication, verified restore, history, and automatic scheduling use cases.
+- `workspace`: local file index and working-tree change detection.
+- `application/backup`: ordinary and encrypted workspace operations, Bucket
+  publication, verified checkout and restore, history and automatic scheduling.
 - `application/add`: reusable ignore-aware local-input staging, symlink policy,
   Flat and Rooted MALT materialization, Merkle DAG import, and candidate recording.
 - `application/writeback`: transport-neutral replay over an exact leased

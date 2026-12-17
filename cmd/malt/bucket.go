@@ -53,7 +53,10 @@ var bucketCreateCmd = &cobra.Command{
 			return err
 		}
 		layout, _ := cmd.Flags().GetString("layout")
-		value, err := gateway.CreateBucketWithLayout(cmd.Context(), args[0], client.BucketLayout(layout))
+		encryption, _ := cmd.Flags().GetString("encryption")
+		value, err := gateway.CreateBucketWithFormat(cmd.Context(), args[0], client.BucketFormat{
+			Layout: client.BucketLayout(layout), Encryption: client.BucketEncryption(encryption),
+		})
 		if err != nil {
 			return err
 		}
@@ -71,7 +74,25 @@ var bucketPullCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		workspace, err := syncer.Pull(cmd.Context())
+		current, err := syncer.Status()
+		if err != nil {
+			return err
+		}
+		store, err := configuredPlanStore()
+		if err != nil {
+			return err
+		}
+		_, bound, err := store.FindTarget(current.BucketID, current.Branch)
+		if err != nil {
+			return err
+		}
+		fetch := syncer.Pull
+		if bound {
+			// Only a successful checkout or local publication may advance
+			// the baseline of a bound working tree.
+			fetch = syncer.Observe
+		}
+		workspace, err := fetch(cmd.Context())
 		if err != nil {
 			return err
 		}
@@ -205,6 +226,7 @@ var bucketBranchCreateCmd = &cobra.Command{
 
 func init() {
 	bucketCreateCmd.Flags().String("layout", "", "Bucket application layout: flat-v1 (default) or rooted-v1")
+	bucketCreateCmd.Flags().String("encryption", "", "Set e2ee for end-to-end encryption (flat-v1 only); omit for ordinary UnixFS")
 	bucketStageCmd.Flags().StringVar(&bucketStageBaseCommit, "base-commit", "", "Original base commit ID")
 	bucketStageCmd.Flags().StringVar(&bucketStageBaseRoot, "base-root", "", "Original base root CID")
 	bucketStageCmd.Flags().Uint64Var(&bucketStageBaseRevision, "base-revision", 0, "Original base head revision")

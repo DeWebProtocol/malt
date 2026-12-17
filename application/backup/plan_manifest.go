@@ -39,6 +39,9 @@ func (s *PlanService) manifestData() ([]byte, error) {
 }
 
 func (s *PlanService) keyResolver() encryptedfs.KeyResolver {
+	if s.plan.Plain() {
+		return nil
+	}
 	return func(epoch uint32) ([32]byte, error) {
 		return s.keys.BucketKey(epoch, s.plan.BucketID)
 	}
@@ -70,7 +73,7 @@ func validateDatasetForPlan(manifest encryptedfs.DatasetManifest, plan Plan) err
 
 func validateDatasetIdentity(manifest encryptedfs.DatasetManifest, plan Plan) error {
 	if manifest.DatasetID != plan.BucketID || manifest.PlanID != plan.ID || manifest.Branch != plan.Branch {
-		return fmt.Errorf("remote encrypted filesystem does not match the selected local plan")
+		return fmt.Errorf("remote filesystem does not match the selected local plan")
 	}
 	return nil
 }
@@ -88,7 +91,7 @@ func (s *PlanService) acceptedObservedRoot(ctx context.Context, localCandidate c
 	if s.roots == nil {
 		return cid.Undef, fmt.Errorf("backup plan trusted-root policy is not configured")
 	}
-	workspace, err := s.sync.Pull(ctx)
+	workspace, err := s.sync.Observe(ctx)
 	if err != nil {
 		return cid.Undef, err
 	}
@@ -110,26 +113,22 @@ func (s *PlanService) checkObservedRoot(workspace bucketsync.Workspace, localCan
 		return cid.Undef, fmt.Errorf("decode observed backup branch root: %w", err)
 	}
 	alias := PlanRootAlias(s.plan.BucketID, s.plan.Branch)
-	if err := s.roots.ObserveHead(
-		alias, observationSource(s.plan.BucketID), s.plan.BucketID, s.plan.Branch,
-		head.CommitID, observed, head.Revision,
-	); err != nil {
+	if err := s.recordObservation(head, observed); err != nil {
 		return cid.Undef, fmt.Errorf("record remote backup head for %s: %w", alias, err)
 	}
-	accepted, err := s.roots.AcceptedRoot(alias)
-	if err != nil {
-		return cid.Undef, &UnacceptedRootError{
-			Plan: s.plan.Name, Alias: alias, Observed: observed,
-			CandidateRecorded: localCandidate.Defined() && observed.Equals(localCandidate), Cause: err,
-		}
-	}
-	if observed.Equals(accepted) {
+	accepted, cause := s.roots.AcceptedRoot(alias)
+	if cause == nil && observed.Equals(accepted) {
 		return accepted, nil
 	}
-	return cid.Undef, &UnacceptedRootError{
-		Plan: s.plan.Name, Alias: alias, Observed: observed, Accepted: accepted,
-		CandidateRecorded: localCandidate.Defined() && observed.Equals(localCandidate),
+	recorded := false
+	if localCandidate.Defined() && observed.Equals(localCandidate) {
+		var checkErr error
+		recorded, checkErr = s.roots.HasCandidate(alias, observed, accepted)
+		if checkErr != nil {
+			return cid.Undef, checkErr
+		}
 	}
+	return cid.Undef, &UnacceptedRootError{Plan: s.plan.Name, Alias: alias, Observed: observed, Accepted: accepted, CandidateRecorded: recorded, Cause: cause}
 }
 
 func observationSource(datasetID string) string {

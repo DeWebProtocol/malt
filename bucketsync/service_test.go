@@ -94,7 +94,7 @@ func TestPushStashesBeforeFetchAndKeepsOriginalBase(t *testing.T) {
 	if gateway.lastPush.BaseCommit != "cmt_base" || gateway.lastPush.BaseRoot != baseRoot.String() || gateway.lastPush.BaseRevision != 1 {
 		t.Fatalf("push used fetched head instead of stashed base: %#v", gateway.lastPush)
 	}
-	if outcome.Result.Status != "merged" || outcome.Workspace.Base.CommitID != "cmt_merge" || len(outcome.Workspace.Stashes) != 0 {
+	if outcome.Result.Status != "merged" || outcome.Workspace.Base != base || outcome.Workspace.Remote.CommitID != "cmt_merge" || len(outcome.Workspace.Stashes) != 0 {
 		t.Fatalf("outcome = %#v", outcome)
 	}
 }
@@ -425,7 +425,7 @@ func TestDelayedPushResponseDoesNotRegressNewerObservedHead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if workspace.Remote.Revision != 3 || workspace.Base.Revision != 3 || len(workspace.Stashes) != 0 {
+	if workspace.Remote.Revision != 3 || workspace.Base.Revision != 2 || workspace.Base.Root != candidateRoot.String() || len(workspace.Stashes) != 0 {
 		t.Fatalf("workspace regressed after delayed push response: %#v", workspace)
 	}
 }

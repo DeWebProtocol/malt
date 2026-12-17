@@ -26,10 +26,10 @@ var (
 var backupCmd = &cobra.Command{
 	Use:   "backup [plan...]",
 	Short: "Push local changes from all or selected backup plans",
-	Long: `Snapshot every changed binding before observing the remote branch,
-then publish the encrypted candidates. Independent binding changes are merged
-automatically by the Gateway; an unmergeable change is preserved on a conflict
-branch and reported without discarding the local candidate.`,
+	Long: `Publish local changes using the layout and encryption pinned at bind time.
+Ordinary UnixFS Buckets map one working directory to their root. An end-to-end
+encrypted Bucket requires a local keyring. Conflicting commits are preserved
+on a separate branch.`,
 	Args: cobra.ArbitraryArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runConfiguredPlanOperation(cmd, "backup", args)
@@ -242,6 +242,7 @@ func runRestore(cmd *cobra.Command, args []string) (resultErr error) {
 			return fmt.Errorf("Bucket %s branch %s already has a local plan; restore it by plan name", bucket.Name, branch)
 		}
 		plan, err = clientbackup.NewRestorePlan(bucket.ID, bucket.Name, branch)
+		plan.Layout, plan.Encryption = string(bucket.Layout), string(bucket.Encryption)
 	}
 	if err != nil {
 		return err

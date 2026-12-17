@@ -135,7 +135,7 @@ func TestWatchRejectsFirstPublicationToAnExistingBranch(t *testing.T) {
 	if _, err := s.Backup(t.Context(), ""); err == nil {
 		t.Fatal("manual backup bypassed the missing watch baseline")
 	}
-	if !slices.Contains(*fs.order, "pull") || slices.Contains(*fs.order, "begin:snapshot") ||
+	if !slices.Contains(*fs.order, "observe") || slices.Contains(*fs.order, "pull") || slices.Contains(*fs.order, "begin:snapshot") ||
 		slices.Contains(*fs.order, "push") || len(roots.candidates) != 0 {
 		t.Fatalf("unexpected publication with a fresh binding: %v", *fs.order)
 	}
@@ -308,4 +308,35 @@ func TestWatchScheduleRespectsReconfigurationCancellationAndBackoff(t *testing.T
 	if _, err := RunScheduledPlan(t.Context(), runner, s.history, plan, state); err != nil || !slices.Equal(service.calls, []string{"sync:", "backup:"}) {
 		t.Fatalf("ordinary schedule = %#v, err=%v", service, err)
 	}
+}
+
+func TestChangingWatchScheduleClearsPreviousFailures(t *testing.T) {
+	s, _, _, _, _ := watchFixture(t)
+	for i := 0; i < 8; i++ {
+		if err := s.history.RecordPlanFailure(s.plan.ID, s.plan.UpdatedAt.Add(-time.Minute), errors.New("old")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	states, err := s.history.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := RunScheduledPlan(t.Context(), offlineRunner{}, s.history, s.plan, states[s.plan.ID])
+	if err == nil {
+		t.Fatal("expected offline failure")
+	}
+	states, err = s.history.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := states[s.plan.ID]
+	if state.FailureCount != 1 || next.Sub(state.LastAttemptAt) != s.plan.Every || !NextScheduledAttempt(s.plan, state).Equal(next) {
+		t.Fatalf("new schedule inherited old failures: %#v next %v", state, next)
+	}
+}
+
+type offlineRunner struct{ PlanRunner }
+
+func (offlineRunner) SyncPlans(context.Context, PlanRequest) (*BatchResult, error) {
+	return nil, errors.New("offline")
 }

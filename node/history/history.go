@@ -44,10 +44,13 @@ const (
 )
 
 type identity struct {
-	Bucket   string
-	Owner    string
-	Layout   string
-	MergeKey string
+	Bucket string
+	Owner  string
+	Layout string
+	// Require an explicit stored policy, including for ordinary UnixFS.
+	// A missing value must never turn an encrypted store into a plain one.
+	Encryption *string
+	MergeKey   string
 }
 
 // Store serializes publication for one locally owned KV namespace. Its owner
@@ -61,11 +64,12 @@ type Store struct {
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$`)
 
-// Open binds a fresh namespace to one Bucket, owner and layout or verifies
+// Open binds a fresh namespace to one Bucket, owner and content format or verifies
 // the previous binding. Recover any interrupted post-publication installs.
-func Open(ctx context.Context, kv kvstore.KVStore, roots Roots, bucketID, owner, layout string) (*Store, error) {
+func Open(ctx context.Context, kv kvstore.KVStore, roots Roots, bucketID, owner, layout, encryption string) (*Store, error) {
 	if kv == nil || roots == nil || !identifier.MatchString(bucketID) || !identifier.MatchString(owner) ||
-		(layout != "flat-v1" && layout != "rooted-v1") {
+		(layout != "flat-v1" && layout != "rooted-v1") ||
+		(encryption != "" && (encryption != "e2ee" || layout != "flat-v1")) {
 		return nil, ErrInvalid
 	}
 	s := &Store{kv: kv, roots: roots}
@@ -87,7 +91,7 @@ func Open(ctx context.Context, kv kvstore.KVStore, roots Roots, bucketID, owner,
 		if err != nil {
 			return nil, err
 		}
-		s.id = identity{Bucket: bucketID, Owner: owner, Layout: layout, MergeKey: base64.RawURLEncoding.EncodeToString(public)}
+		s.id = identity{Bucket: bucketID, Owner: owner, Layout: layout, Encryption: &encryption, MergeKey: base64.RawURLEncoding.EncodeToString(public)}
 		batch := kv.Batch()
 		defer batch.Cancel()
 		if err := put(batch, identityKey, s.id); err != nil {
@@ -104,8 +108,8 @@ func Open(ctx context.Context, kv kvstore.KVStore, roots Roots, bucketID, owner,
 	if err != nil {
 		return nil, err
 	}
-	if s.id.Bucket != bucketID || s.id.Owner != owner || s.id.Layout != layout {
-		return nil, fmt.Errorf("%w: stored Bucket, owner or layout differs", ErrConflict)
+	if s.id.Bucket != bucketID || s.id.Owner != owner || s.id.Layout != layout || s.id.Encryption == nil || *s.id.Encryption != encryption {
+		return nil, fmt.Errorf("%w: stored Bucket, owner, layout or encryption differs or is missing", ErrConflict)
 	}
 	if key, err := base64.RawURLEncoding.DecodeString(s.id.MergeKey); err != nil || len(key) != ed25519.PublicKeySize {
 		return nil, errors.New("invalid history merge key")

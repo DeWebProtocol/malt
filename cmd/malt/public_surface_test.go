@@ -8,7 +8,7 @@ import (
 )
 
 func TestRootCommandExposesSupportedApplications(t *testing.T) {
-	want := []string{"add", "backup", "bucket", "cat", "conflict", "daemon", "gateway", "init", "login", "merkledag", "mount", "recovery", "resolve", "restore", "rm", "root", "signing-key", "stat", "sync", "unmount", "verify"}
+	want := []string{"add", "backup", "bucket", "cat", "conflict", "daemon", "gateway", "init", "login", "merkledag", "mount", "recovery", "resolve", "restore", "rm", "root", "signing-key", "stat", "sync", "unmount", "verify", "workspace"}
 	var got []string
 	for _, command := range rootCmd.Commands() {
 		if !command.Hidden {
@@ -18,6 +18,25 @@ func TestRootCommandExposesSupportedApplications(t *testing.T) {
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
 		t.Fatalf("public commands = %v, want %v", got, want)
+	}
+}
+
+func TestWorkspaceAndBucketFormatFlags(t *testing.T) {
+	for _, action := range []string{"fetch", "status", "commit", "push"} {
+		cmd, _, err := rootCmd.Find([]string{"workspace", action})
+		if err != nil || cmd.Name() != action || !cmd.Runnable() || cmd.ValidateArgs(nil) == nil ||
+			cmd.ValidateArgs([]string{"docs"}) != nil || cmd.ValidateArgs([]string{"one", "two"}) == nil {
+			t.Fatalf("workspace %s must require one plan: %v", action, err)
+		}
+		if (cmd.Flag("message") != nil) != (action == "commit") {
+			t.Fatalf("unexpected workspace %s message flag", action)
+		}
+	}
+	for _, path := range [][]string{{"bucket", "create"}, {"gateway", "serve"}} {
+		cmd, _, err := rootCmd.Find(path)
+		if err != nil || cmd.Flag("encryption") == nil || cmd.Flag("encryption").DefValue != "" {
+			t.Fatalf("%v must support optional encryption: %v", path, err)
+		}
 	}
 }
 

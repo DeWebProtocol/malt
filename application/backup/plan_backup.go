@@ -13,6 +13,7 @@ import (
 	"github.com/dewebprotocol/malt-client/bucketsync"
 	"github.com/dewebprotocol/malt-client/internal/filelock"
 	encryptedfs "github.com/dewebprotocol/malt-client/unixfs/encrypted"
+	idx "github.com/dewebprotocol/malt-client/workspace"
 	"github.com/dewebprotocol/malt-core/derivation"
 	"github.com/dewebprotocol/malt-core/maltcid"
 	cid "github.com/ipfs/go-cid"
@@ -22,8 +23,8 @@ type backupMode uint8
 
 const (
 	ordinaryBackup backupMode = iota
-	watchBackup
-	resolvedBackup
+	syncBackup
+	localCommit
 )
 
 func (s *PlanService) Backup(ctx context.Context, message string) (*Result, error) {
@@ -46,7 +47,7 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 		return nil, err
 	}
 	if err := s.filesystem.RecoverSnapshots(ctx, s.snapshotDirectory()); err != nil {
-		return nil, fmt.Errorf("recover local encrypted filesystem snapshots: %w", err)
+		return nil, fmt.Errorf("recover local filesystem snapshots: %w", err)
 	}
 	if err := (installer{planID: s.plan.ID}).recoverInstallTransaction(s.syncTransactionPath()); err != nil {
 		return nil, err
@@ -54,9 +55,16 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 	if pending, err := s.history.Pending(); err != nil {
 		return nil, err
 	} else if pending != nil {
-		return s.retryPending(ctx, *pending)
+		if recovered, err := s.recoverResolution(pending); err != nil {
+			return nil, err
+		} else if !recovered {
+			if mode == localCommit {
+				return &pending.Result, fmt.Errorf("%w: push or resolve the existing local commit first", ErrPendingWorkspace)
+			}
+			return s.retryPending(ctx, *pending)
+		}
 	}
-	before, err := s.bindingFingerprints(ctx)
+	before, index, err := s.scan(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +76,25 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 	if err != nil {
 		return nil, err
 	}
-	changed := changedBindings(s.plan.Bindings, before, last.BindingFingerprints)
+	previous, err := idx.Load(s.indexDir(), last.IndexID)
+	if err != nil {
+		return nil, fmt.Errorf("read workspace index: %w", err)
+	}
+	if last.IndexID != "" {
+		if err := idx.RetainCurrent(s.indexDir(), last.IndexID); err != nil {
+			return nil, fmt.Errorf("prune workspace indexes: %w", err)
+		}
+	}
+	changed := make([]Binding, 0, len(s.plan.Bindings))
+	for _, binding := range s.plan.Bindings {
+		if last.IndexID != "" {
+			if !previous[binding.ID].Equal(index[binding.ID], s.plan.Plain()) {
+				changed = append(changed, binding)
+			}
+		} else if before[binding.ID] != last.BindingFingerprints[binding.ID] {
+			changed = append(changed, binding)
+		}
+	}
 	manifestChanged := manifestFingerprint != last.ManifestFingerprint
 	if len(changed) == 0 && !manifestChanged {
 		workspace, err := s.sync.Status()
@@ -78,7 +104,7 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 		if stash := firstBranchedStash(workspace); stash != nil {
 			result := &Result{
 				PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch,
-				Source: s.plan.ID, Profile: encryptedfs.ProfileID,
+				Source: s.plan.ID, Profile: s.profile(),
 				Base: stash.Base, CandidateRoot: stash.CandidateRoot,
 			}
 			return result, &ConflictError{Plan: s.plan.Name, Branch: stash.Branch}
@@ -86,16 +112,23 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 		now := time.Now().UTC()
 		result := &Result{
 			PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch,
-			Source: s.plan.ID, Profile: encryptedfs.ProfileID,
+			Source: s.plan.ID, Profile: s.profile(),
 			SourceFingerprint: combinedFingerprint(before), BindingFingerprints: before,
 			ManifestFingerprint: manifestFingerprint, Skipped: true, CompletedAt: now, LocalRoot: last.LocalRoot,
 		}
-		// Watch mode reports the combined result only after checking the
+		// Two-way sync reports the combined result only after checking the
 		// remote side, so a failed poll cannot reset its own retry counter.
-		if mode == watchBackup {
-			if last.CandidateRoot == last.LocalRoot {
-				result.CandidateRoot = last.CandidateRoot
+		result.IndexID, result.LocalCommit = last.IndexID, last.LocalCommit
+		if result.IndexID == "" {
+			result.IndexID, err = index.Save(s.indexDir())
+			if err != nil {
+				return nil, err
 			}
+		}
+		if last.CandidateRoot == last.LocalRoot {
+			result.CandidateRoot = last.CandidateRoot
+		}
+		if mode == syncBackup {
 			return result, nil
 		}
 		if err := s.history.RecordResult(s.plan.ID, *result); err != nil {
@@ -112,10 +145,17 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 		return nil, &ConflictError{Plan: s.plan.Name, Branch: stash.Branch}
 	}
 	if !workspace.Initialized {
-		workspace, err = s.sync.Pull(ctx)
+		workspace, err = s.sync.Observe(ctx)
 		if err != nil {
 			return nil, err
 		}
+		if workspace.Remote.Root != "" || workspace.Base.Root != "" {
+			return nil, fmt.Errorf("no matching local baseline for %s, restore the remote dataset to a separate directory and compare before publishing", s.plan.Name)
+		}
+		if err = s.sync.AdvanceBase(workspace.Base, workspace.Remote); err != nil {
+			return nil, err
+		}
+		workspace.Base = workspace.Remote
 	}
 	if len(workspace.Stashes) != 0 {
 		return nil, fmt.Errorf("%w in plan %s; resolve existing branch work first", ErrPendingWorkspace, s.plan.Name)
@@ -127,26 +167,27 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 	alias := PlanRootAlias(s.plan.BucketID, s.plan.Branch)
 	accepted, acceptedErr := s.roots.AcceptedRoot(alias)
 	acceptedBase := baseCID.Defined() && acceptedErr == nil && accepted.Equals(baseCID)
-	// A manual sync or backup of a watched plan has the same baseline
-	// requirement as a poll. Only an actual conflict resolution may publish
-	// a replacement tree based on the user's explicit merge decision.
-	if mode == watchBackup || (s.plan.Watch && mode != resolvedBackup) {
+	// An observation or trust decision is not an installation. Never
+	// claim an unrelated revision as the parent of work from this disk.
+	if mode != ordinaryBackup || s.plan.Watch || s.plan.Layout != "" || last.LocalRoot != "" {
 		if last.LocalRoot != workspace.Base.Root {
-			return nil, fmt.Errorf("watch paused for %s: no matching local baseline for branch %s, restore the remote dataset to a separate directory and compare it with your files before publishing", s.plan.Name, s.plan.Branch)
+			return nil, fmt.Errorf("no matching local baseline for %s, restore the remote dataset to a separate directory and compare before publishing", s.plan.Name)
 		}
-		if baseCID.Defined() && !acceptedBase {
-			return nil, &UnacceptedRootError{
-				Plan: s.plan.Name, Alias: alias, Observed: baseCID, Accepted: accepted, Cause: acceptedErr,
-				CandidateRecorded: last.CandidateRoot == workspace.Base.Root,
-			}
+	}
+	if baseCID.Defined() && !acceptedBase {
+		if accepted.Defined() && workspace.Remote.Root == accepted.String() && last.LocalRoot == workspace.Base.Root {
+			return nil, fmt.Errorf("%w: local edits are based on %s, but %s was accepted before checkout; preserve edits and compare with a separate restore", ErrBackupConflict, baseCID, accepted)
 		}
+		recorded, checkErr := s.roots.HasCandidate(alias, baseCID, accepted)
+		if checkErr != nil {
+			return nil, checkErr
+		}
+		if !recorded && workspace.Remote.Root != workspace.Base.Root {
+			return nil, fmt.Errorf("%w: edit base and remote Head differ, fetch and compare before publishing", ErrBackupConflict)
+		}
+		return nil, &UnacceptedRootError{Plan: s.plan.Name, Alias: alias, Observed: baseCID, Accepted: accepted, Cause: acceptedErr, CandidateRecorded: recorded}
 	}
 	needsUnchangedBindings := len(changed) != len(s.plan.Bindings)
-	if needsUnchangedBindings && !acceptedBase {
-		return nil, &UnacceptedRootError{
-			Plan: s.plan.Name, Alias: alias, Observed: baseCID, Accepted: accepted, Cause: acceptedErr,
-		}
-	}
 	backend := maltcid.BackendKindUnknown
 	if baseCID.Defined() {
 		descriptor, _, parseErr := maltcid.ParseRoot(baseCID)
@@ -161,10 +202,10 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 	} else {
 		backend, err = s.filesystem.DefaultBackend(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("select encrypted filesystem commitment backend: %w", err)
+			return nil, fmt.Errorf("select filesystem commitment backend: %w", err)
 		}
 		if backend != maltcid.BackendKindKZG && backend != maltcid.BackendKindIPA {
-			return nil, fmt.Errorf("encrypted filesystem commitment backend %q is unsupported", backend)
+			return nil, fmt.Errorf("filesystem commitment backend %q is unsupported", backend)
 		}
 	}
 	base, err := s.sync.CurrentBase(baseCID)
@@ -172,7 +213,19 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 		return nil, err
 	}
 	var baseDataset *PlanDataset
-	if needsUnchangedBindings || (!manifestChanged && acceptedBase) {
+	// A durable local snapshot must not require the network to reuse a
+	// manifest. Offline commits re-create all bound trees from pinned inputs.
+	_, durable := s.filesystem.(frozenPublisher)
+	if s.plan.Plain() && manifestChanged {
+		changed = s.plan.Bindings
+		needsUnchangedBindings = false
+	}
+	if durable && !s.plan.Plain() && (mode == localCommit || manifestChanged || baseCID.Defined() && !needsUnchangedBindings) {
+		changed = s.plan.Bindings
+		needsUnchangedBindings = false
+		manifestChanged = true
+	}
+	if !s.plan.Plain() && (needsUnchangedBindings || (!manifestChanged && acceptedBase)) {
 		if !baseCID.Defined() {
 			return nil, fmt.Errorf("encrypted filesystem base root is required to reuse unchanged data")
 		}
@@ -187,22 +240,26 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 			return nil, err
 		}
 	}
-	epoch := s.keys.ActiveEpoch()
-	bucketKey, err := s.keys.BucketKey(epoch, s.plan.BucketID)
-	if err != nil {
-		return nil, err
-	}
-	indexKey, err := s.keys.BucketKey(encryptedfs.NamespaceKeyEpoch, s.plan.BucketID)
-	if err != nil {
-		return nil, fmt.Errorf("load encrypted filesystem namespace key: %w", err)
+	var epoch uint32
+	var bucketKey, indexKey [32]byte
+	if !s.plan.Plain() {
+		epoch = s.keys.ActiveEpoch()
+		bucketKey, err = s.keys.BucketKey(epoch, s.plan.BucketID)
+		if err != nil {
+			return nil, err
+		}
+		indexKey, err = s.keys.BucketKey(encryptedfs.NamespaceKeyEpoch, s.plan.BucketID)
+		if err != nil {
+			return nil, fmt.Errorf("load encrypted filesystem namespace key: %w", err)
+		}
 	}
 	snapshot, err := s.filesystem.BeginSnapshot(ctx, backend, s.snapshotDirectory())
 	if err != nil {
-		return nil, fmt.Errorf("begin local encrypted filesystem snapshot: %w", err)
+		return nil, fmt.Errorf("begin local filesystem snapshot: %w", err)
 	}
 	defer func() {
 		if err := snapshot.Close(); err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("clean local encrypted filesystem snapshot: %w", err))
+			resultErr = errors.Join(resultErr, fmt.Errorf("clean local filesystem snapshot: %w", err))
 		}
 	}()
 	preparedByID := make(map[string]encryptedfs.PreparedBinding, len(changed))
@@ -221,7 +278,7 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 			return nil, fmt.Errorf("fingerprint pinned binding %s: %w", binding.Name, err)
 		}
 		if pinnedBefore != before[binding.ID] {
-			return nil, fmt.Errorf("binding %s changed before its encrypted MALT-native snapshot was pinned; retry", binding.Name)
+			return nil, fmt.Errorf("binding %s changed before its MALT snapshot was pinned; retry", binding.Name)
 		}
 		prepared, err := snapshot.PrepareBinding(ctx, encryptedfs.BindingSource{
 			DatasetID: s.plan.BucketID, DatasetName: s.plan.Name, Branch: s.plan.Branch,
@@ -230,17 +287,20 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 			Epoch: epoch, BucketKey: bucketKey, IndexKey: indexKey,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("build local encrypted MALT-native binding %s: %w", binding.Name, err)
+			return nil, fmt.Errorf("build local MALT binding %s: %w", binding.Name, err)
 		}
 		if prepared.SourceFingerprint != pinnedBefore {
-			return nil, fmt.Errorf("binding %s changed while its bytes were encrypted; retry", binding.Name)
+			if !s.plan.Plain() {
+				return nil, fmt.Errorf("binding %s changed while its bytes were encrypted; retry", binding.Name)
+			}
+			return nil, fmt.Errorf("binding %s changed during staging; retry", binding.Name)
 		}
 		after, err := fingerprintPinnedSource(ctx, sourceRoot, displayName)
 		if err != nil {
 			return nil, err
 		}
 		if after != before[binding.ID] {
-			return nil, fmt.Errorf("binding %s changed while its encrypted MALT-native snapshot was being created; retry", binding.Name)
+			return nil, fmt.Errorf("binding %s changed while its MALT snapshot was being created; retry", binding.Name)
 		}
 		preparedByID[binding.ID] = prepared
 		encryptedBytes += prepared.EncryptedBytes
@@ -275,22 +335,39 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 	}
 	built, err := snapshot.BuildDataset(ctx, request)
 	if err != nil {
-		return nil, fmt.Errorf("build encrypted MALT-native dataset: %w", err)
+		return nil, fmt.Errorf("build MALT dataset: %w", err)
 	}
 	candidate := built.Root
 	encryptedBytes += built.EncryptedBytes
 	if !candidate.Defined() {
 		return nil, fmt.Errorf("backup plan produced no candidate root")
 	}
-	if err := snapshot.Publish(ctx); err != nil {
-		return nil, fmt.Errorf("publish locally verified encrypted MALT-native snapshot: %w", err)
+	indexID, err := index.Save(s.indexDir())
+	if err != nil {
+		return nil, fmt.Errorf("save workspace index: %w", err)
+	}
+	if s.plan.Plain() && candidate.Equals(baseCID) {
+		result := &Result{PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch, Source: s.plan.ID, Profile: s.profile(), Base: base, LocalRoot: base.Root, LocalCommit: base.CommitID, Skipped: true, CompletedAt: time.Now().UTC(), IndexID: indexID, BindingFingerprints: before, SourceFingerprint: combinedFingerprint(before), ManifestFingerprint: manifestFingerprint}
+		return result, s.history.RecordResult(s.plan.ID, *result)
+	}
+	if durable {
+		if err := s.freeze(ctx, snapshot); err != nil {
+			return nil, err
+		}
+	} else {
+		if mode == localCommit {
+			return nil, fmt.Errorf("filesystem cannot retain local commits")
+		}
+		if err := snapshot.Publish(ctx); err != nil {
+			return nil, fmt.Errorf("publish locally verified snapshot: %w", err)
+		}
 	}
 	candidateBase := cid.Undef
 	if acceptedErr == nil && accepted.Defined() {
 		candidateBase = accepted
 	}
-	if err := s.roots.ObserveCandidate(alias, candidate, candidateBase, "encrypted-backup:"+s.plan.ID); err != nil {
-		return nil, fmt.Errorf("record locally verified encrypted filesystem candidate %s: %w", candidate, err)
+	if err := s.roots.ObserveCandidate(alias, candidate, candidateBase, s.profile()+":"+s.plan.ID); err != nil {
+		return nil, fmt.Errorf("record locally verified workspace candidate %s: %w", candidate, err)
 	}
 	message = strings.TrimSpace(message)
 	if message == "" {
@@ -298,11 +375,14 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 	}
 	if message == "" {
 		message = "encrypted MALT-native backup"
+		if s.plan.Plain() {
+			message = "UnixFS workspace update"
+		}
 	}
 	result := &Result{
 		PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch,
-		Source: s.plan.ID, Profile: encryptedfs.ProfileID, KeyEpoch: epoch,
-		EncryptedBytes: encryptedBytes, SourceFingerprint: combinedFingerprint(before),
+		Source: s.plan.ID, Profile: s.profile(), KeyEpoch: epoch,
+		IndexID: indexID, Pending: true, EncryptedBytes: encryptedBytes, SourceFingerprint: combinedFingerprint(before),
 		BindingFingerprints: cloneFingerprints(before), ChangedBindings: bindingNames(changed),
 		ManifestFingerprint: manifestFingerprint, Base: base, CandidateRoot: candidate.String(), LocalRoot: candidate.String(),
 	}
@@ -310,7 +390,7 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 	if candidateBase.Defined() {
 		candidateBaseText = candidateBase.String()
 	}
-	pending := PendingBackup{
+	pending := PendingBackup{Frozen: durable,
 		BucketID: s.plan.BucketID, PlanID: s.plan.ID, Message: message,
 		CandidateBase: candidateBaseText, CandidateRecorded: true,
 		Result: *result, CreatedAt: time.Now().UTC(),
@@ -318,33 +398,11 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 	if err := s.history.SetPending(pending); err != nil {
 		return result, fmt.Errorf("journal backup plan candidate %s: %w", candidate, err)
 	}
-	stash, err := s.sync.Stage(candidate, base, cid.Undef, message)
-	if err != nil {
-		return result, fmt.Errorf("stage backup plan candidate %s: %w", candidate, err)
-	}
-	if err := s.history.MarkPendingStaged(candidate.String(), stash); err != nil {
-		return result, fmt.Errorf("freeze backup plan push %s: %w", candidate, err)
-	}
-	push, err := s.sync.Push(ctx, candidate, cid.Undef, message)
-	if err != nil {
-		return result, fmt.Errorf("push backup plan candidate %s: %w", candidate, err)
-	}
-	result.Push = push
-	result.CompletedAt = time.Now().UTC()
-	if push.Result.Status == "branched" {
-		if err := s.history.MarkPendingConflict(candidate.String(), *result); err != nil {
-			return result, fmt.Errorf("journal backup conflict %s: %w", candidate, err)
-		}
-		return result, &ConflictError{Plan: s.plan.Name, Push: push}
-	}
-	if err := s.history.CompletePending(candidate.String(), s.plan.ID, *result); err != nil {
-		return result, fmt.Errorf("complete backup plan candidate %s: %w", candidate, err)
-	}
-	return result, nil
+	return s.publishCommit(ctx, pending, false, mode == localCommit)
 }
 
 func (s *PlanService) retryPending(ctx context.Context, pending PendingBackup) (*Result, error) {
-	if pending.Result.Profile != encryptedfs.ProfileID {
+	if pending.Result.Profile != s.profile() {
 		result := pending.Result
 		return &result, fmt.Errorf(
 			"%w; pending backup uses unsupported profile %q",
@@ -377,8 +435,16 @@ func (s *PlanService) retryPending(ctx context.Context, pending PendingBackup) (
 			return nil, fmt.Errorf("%w; durable trust state has no exact pending candidate %s", ErrPendingWorkspace, candidate)
 		}
 	}
+	return s.publishCommit(ctx, pending, true, false)
+}
+
+func (s *PlanService) publishCommit(ctx context.Context, pending PendingBackup, retry, localOnly bool) (*Result, error) {
 	result := pending.Result
-	result.RetriedPending = true
+	candidate, err := cid.Parse(result.CandidateRoot)
+	if err != nil {
+		return nil, err
+	}
+	result.RetriedPending = retry
 	workspace, err := s.sync.Status()
 	if err != nil {
 		return &result, err
@@ -390,9 +456,12 @@ func (s *PlanService) retryPending(ctx context.Context, pending PendingBackup) (
 	if !workspace.Initialized {
 		return &result, fmt.Errorf("%w; plan workspace is not initialized", ErrPendingWorkspace)
 	}
+	if pending.Resolution != nil && !found {
+		return &result, fmt.Errorf("%w: run sync to finish the recorded conflict resolution", ErrPendingWorkspace)
+	}
 	if pending.StashID != "" && !found {
 		stash, err = s.sync.RestorePending(bucketsync.Stash{
-			ID: pending.StashID, PushID: pending.PushID, CandidateRoot: candidate.String(),
+			SignedCommit: pending.SignedCommit, ID: pending.StashID, PushID: pending.PushID, CandidateRoot: candidate.String(),
 			Base: result.Base, Message: pending.Message, RequestFrozen: true,
 			Status: "pending", CreatedAt: pending.CreatedAt,
 		})
@@ -414,14 +483,46 @@ func (s *PlanService) retryPending(ctx context.Context, pending PendingBackup) (
 			return &result, err
 		}
 	}
-	if err := s.history.MarkPendingStaged(candidate.String(), stash); err != nil {
+	if pending.Frozen {
+		if pending.SignedCommit != nil && (stash.SignedCommit == nil || stash.SignedCommit.ID != pending.SignedCommit.ID) {
+			return &result, fmt.Errorf("local commit differs from pending signed request")
+		}
+		signer, ok := s.sync.(stashSigner)
+		if !ok {
+			return &result, fmt.Errorf("workspace lacks a local commit signer")
+		}
+		stash, err = signer.SignStash(ctx, stash, localOnly)
+		if stash.SignedCommit == nil {
+			if err == nil {
+				err = fmt.Errorf("signer returned no local commit")
+			}
+			return &result, err
+		}
+		result.LocalCommit = stash.SignedCommit.ID
+	}
+	// A disconnected publisher may have completed the local signature
+	// before failing to confirm the current login. Keep the envelope.
+	if err = errors.Join(err, s.history.MarkPendingStaged(candidate.String(), stash)); err != nil {
 		return &result, err
+	}
+	if localOnly {
+		return &result, nil
+	}
+	if pending.Frozen {
+		publisher, ok := s.filesystem.(frozenPublisher)
+		if !ok {
+			return &result, fmt.Errorf("cannot publish frozen workspace")
+		}
+		if err := publisher.PublishFrozen(ctx, s.commitDirectory(), candidate); err != nil {
+			return &result, fmt.Errorf("local commit %s saved; publish snapshot: %w", result.LocalCommit, err)
+		}
 	}
 	push, err := s.sync.Push(ctx, candidate, cid.Undef, pending.Message)
 	if err != nil {
 		return &result, err
 	}
 	result.Push = push
+	result.Pending = false
 	result.CompletedAt = time.Now().UTC()
 	if push.Result.Status == "branched" {
 		if err := s.history.MarkPendingConflict(candidate.String(), result); err != nil {
@@ -431,6 +532,11 @@ func (s *PlanService) retryPending(ctx context.Context, pending PendingBackup) (
 	}
 	if err := s.history.CompletePending(candidate.String(), s.plan.ID, result); err != nil {
 		return &result, err
+	}
+	if pending.Frozen {
+		if err := s.cleanPublication(); err != nil {
+			return &result, err
+		}
 	}
 	return &result, nil
 }
@@ -459,7 +565,7 @@ func (s *PlanService) lastBackup() (*Result, error) {
 	if last == nil {
 		return &Result{}, nil
 	}
-	if last.Profile != encryptedfs.ProfileID {
+	if last.Profile != s.profile() {
 		return nil, fmt.Errorf("backup history uses unsupported profile %q", last.Profile)
 	}
 	return last, nil
@@ -474,16 +580,6 @@ func rootCID(raw string) (cid.Cid, error) {
 		return cid.Undef, fmt.Errorf("decode backup base root: %w", err)
 	}
 	return value, nil
-}
-
-func changedBindings(bindings []Binding, current, previous map[string]string) []Binding {
-	result := make([]Binding, 0, len(bindings))
-	for _, binding := range bindings {
-		if current[binding.ID] != previous[binding.ID] {
-			result = append(result, binding)
-		}
-	}
-	return result
 }
 
 func bindingNames(values []Binding) []string {
