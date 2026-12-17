@@ -16,6 +16,7 @@ import (
 
 type PlanRootPolicy interface {
 	AcceptedRoot(alias string) (cid.Cid, error)
+	CompleteIfAccepted(alias string, expected cid.Cid, operation func() error) (bool, error)
 	ObserveCandidate(alias string, candidateRoot, baseRoot cid.Cid, source string) error
 	ObserveHead(alias, source, datasetID, branch, commitID string, root cid.Cid, revision uint64) error
 	HasCandidate(alias string, candidateRoot, baseRoot cid.Cid) (bool, error)

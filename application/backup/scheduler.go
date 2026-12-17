@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -422,4 +423,58 @@ func cloneConflictCheckout(value ConflictCheckout) ConflictCheckout {
 		value.Bindings[i].Paths = append([]string(nil), value.Bindings[i].Paths...)
 	}
 	return value
+}
+
+// NextScheduledAttempt preserves retry backoff across daemon restarts. A
+// changed schedule takes effect at the next tick, even after a long interval.
+func NextScheduledAttempt(plan Plan, state PlanState) time.Time {
+	if state.FailureCount > 0 && !state.LastAttemptAt.Before(plan.UpdatedAt) {
+		return state.LastAttemptAt.Add(retryDelay(plan, state.FailureCount))
+	}
+	if state.LastResult != nil && !state.LastResult.CompletedAt.Before(plan.UpdatedAt) {
+		return state.LastResult.CompletedAt.Add(plan.Every)
+	}
+	return time.Time{}
+}
+
+func retryDelay(plan Plan, failures int) time.Duration {
+	if !plan.Watch {
+		return max(30*time.Second, min(plan.Every, 5*time.Minute))
+	}
+	delay := max(plan.Every, ScheduleTick)
+	for i := 1; i < failures && delay < 5*time.Minute; i++ {
+		delay = min(2*delay, 5*time.Minute)
+	}
+	return delay
+}
+
+// RunScheduledPlan selects a single operation for one persisted plan. Manual
+// Sync remains interactive at the CLI. The scheduler never requests a merge.
+func RunScheduledPlan(ctx context.Context, runner PlanRunner, history *History, plan Plan, state PlanState) (time.Time, error) {
+	now := time.Now().UTC()
+	if err := ctx.Err(); err != nil {
+		return time.Time{}, err
+	}
+	if !plan.Enabled || plan.Every <= 0 || plan.UpdatedAt.IsZero() {
+		return time.Time{}, fmt.Errorf("schedule for %s is inactive", plan.Name)
+	}
+	if err := history.RecordPlanAttempt(plan.ID, now); err != nil {
+		return now.Add(time.Minute), err
+	}
+	run := runner.BackupPlans
+	if plan.Watch {
+		run = runner.SyncPlans
+	}
+	result, err := run(ctx, PlanRequest{Plans: []string{plan.ID}, Message: plan.Message, ScheduledRevision: plan.UpdatedAt})
+	finished := time.Now().UTC()
+	if err == nil {
+		return finished.Add(plan.Every), nil
+	}
+	// The batch error summarizes counts. Keep the actionable trust or
+	// conflict message in the history shown by schedule list as well.
+	if result != nil && len(result.Failures) == 1 {
+		err = fmt.Errorf("%w: %s", err, result.Failures[0].Error)
+	}
+	err = errors.Join(err, history.RecordPlanFailure(plan.ID, finished, err))
+	return finished.Add(retryDelay(plan, state.FailureCount+1)), err
 }

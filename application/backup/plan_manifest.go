@@ -92,6 +92,10 @@ func (s *PlanService) acceptedObservedRoot(ctx context.Context, localCandidate c
 	if err != nil {
 		return cid.Undef, err
 	}
+	return s.checkObservedRoot(workspace, localCandidate)
+}
+
+func (s *PlanService) checkObservedRoot(workspace bucketsync.Workspace, localCandidate cid.Cid) (cid.Cid, error) {
 	for _, stash := range workspace.Stashes {
 		if stash.Status == "pending" {
 			return cid.Undef, fmt.Errorf("%w in plan %s", ErrPendingWorkspace, s.plan.Name)

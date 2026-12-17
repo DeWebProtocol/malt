@@ -43,6 +43,14 @@ func (p *recordingPlanRootPolicy) AcceptedRoot(string) (cid.Cid, error) {
 	return p.accepted, p.acceptedErr
 }
 
+func (p *recordingPlanRootPolicy) CompleteIfAccepted(alias string, expected cid.Cid, operation func() error) (bool, error) {
+	current, err := p.AcceptedRoot(alias)
+	if err != nil || !current.Equals(expected) {
+		return false, err
+	}
+	return true, operation()
+}
+
 func (p *recordingPlanRootPolicy) ObserveCandidate(alias string, candidate, base cid.Cid, source string) error {
 	p.candidates = append(p.candidates, recordedPlanCandidate{alias: alias, source: source, candidate: candidate, base: base})
 	return p.candidateErr
@@ -134,6 +142,7 @@ func TestAcceptedObservedRootRejectsStaleObservationBeforeTrustSelection(t *test
 }
 
 type inspectingPlanFilesystem struct {
+	onRestore                 func()
 	order                     *[]string
 	snapshots                 map[string]string
 	datasets                  map[string]*PlanDataset
@@ -257,7 +266,13 @@ func (m *inspectingPlanFilesystem) RestoreBinding(_ context.Context, _ *PlanData
 }
 
 func (m *inspectingPlanFilesystem) RestoreBindingRoot(_ context.Context, _ *PlanDataset, bindingID string, root *os.Root, _ encryptedfs.KeyResolver) error {
-	return root.WriteFile("value.txt", []byte(m.snapshots[bindingID]), 0o600)
+	if err := root.WriteFile("value.txt", []byte(m.snapshots[bindingID]), 0o600); err != nil {
+		return err
+	}
+	if m.onRestore != nil {
+		m.onRestore()
+	}
+	return nil
 }
 
 func TestPlanBackupChecksWorkspaceBeforeLocalSnapshot(t *testing.T) {
@@ -968,7 +983,13 @@ func TestRestoredBaselinePreventsUnchangedRepublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	baseline, err := service.RecordRestoredBaseline(t.Context())
+	fingerprints, err := service.bindingFingerprints(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline, err := service.RecordRestoredBaseline(t.Context(), RestoredBranch{
+		Plan: plan, Root: root, fingerprints: fingerprints,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

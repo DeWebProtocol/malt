@@ -22,6 +22,16 @@ import (
 
 const planStoreVersion = 1
 
+// ScheduleTick is the daemon's scheduling resolution.
+const ScheduleTick = 5 * time.Second
+
+type Schedule struct {
+	Every   time.Duration
+	Enabled bool
+	Message string
+	Watch   bool
+}
+
 // Plan is one complete backup and restore history on a writable Bucket branch.
 // Bindings within a Plan are published together and restored together.
 type Plan struct {
@@ -31,6 +41,7 @@ type Plan struct {
 	BucketName string        `json:"bucket_name,omitempty"`
 	Branch     string        `json:"branch"`
 	Bindings   []Binding     `json:"bindings"`
+	Watch      bool          `json:"watch,omitempty"`
 	Every      time.Duration `json:"every,omitempty"`
 	Enabled    bool          `json:"enabled"`
 	Message    string        `json:"message,omitempty"`
@@ -294,9 +305,12 @@ func (s *PlanStore) Bind(request BindRequest) (Plan, Binding, error) {
 	return result, binding, err
 }
 
-func (s *PlanStore) SetSchedule(selector string, every time.Duration, enabled bool, message string) (Plan, error) {
-	if every <= 0 {
+func (s *PlanStore) SetSchedule(selector string, schedule Schedule) (Plan, error) {
+	if schedule.Every <= 0 {
 		return Plan{}, fmt.Errorf("backup schedule interval must be positive")
+	}
+	if schedule.Watch && schedule.Every < ScheduleTick {
+		return Plan{}, fmt.Errorf("watch interval must be at least %s", ScheduleTick)
 	}
 	var result Plan
 	err := s.withFile(true, func(value *planFile) error {
@@ -304,9 +318,10 @@ func (s *PlanStore) SetSchedule(selector string, every time.Duration, enabled bo
 		if err != nil {
 			return err
 		}
-		plan.Every = every
-		plan.Enabled = enabled
-		plan.Message = strings.TrimSpace(message)
+		plan.Every = schedule.Every
+		plan.Enabled = schedule.Enabled
+		plan.Watch = schedule.Watch
+		plan.Message = strings.TrimSpace(schedule.Message)
 		plan.UpdatedAt = time.Now().UTC()
 		value.Plans[id] = plan
 		result = clonePlan(plan)
@@ -363,6 +378,7 @@ func (s *PlanStore) ClearSchedule(selector string) (Plan, error) {
 		if err != nil {
 			return err
 		}
+		plan.Watch = false
 		plan.Every = 0
 		plan.Enabled = false
 		plan.Message = ""
@@ -496,6 +512,9 @@ func (s *PlanStore) write(value planFile) error {
 }
 
 func validatePlan(plan Plan) error {
+	if plan.Watch && plan.Every < ScheduleTick {
+		return fmt.Errorf("watch interval must be at least %s", ScheduleTick)
+	}
 	if plan.ID == "" || plan.BucketID == "" || plan.Name == "" || plan.Branch == "" || plan.CreatedAt.IsZero() {
 		return fmt.Errorf("record is incomplete")
 	}

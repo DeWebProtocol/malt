@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
@@ -203,7 +204,7 @@ func syncRoot(root *os.Root) error {
 	if err != nil {
 		return err
 	}
-	syncErr := file.Sync()
+	syncErr := durablefile.SyncDirectory(file)
 	closeErr := file.Close()
 	return errors.Join(syncErr, closeErr)
 }
@@ -252,7 +253,14 @@ func syncInstallTree(root *os.Root, name string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("prepared installation contains unsupported file type: %s", name)
 	}
-	file, err := root.Open(name)
+	flags := os.O_RDONLY
+	// Windows FlushFileBuffers needs a writable handle. Encrypted restore
+	// and merge already sync staged files before closing the writer. Keep
+	// read-only files read-only and still check their identity here.
+	if runtime.GOOS == "windows" && info.Mode().Perm()&0o200 != 0 {
+		flags = os.O_RDWR
+	}
+	file, err := root.OpenFile(name, flags, 0)
 	if err != nil {
 		return err
 	}
@@ -261,7 +269,7 @@ func syncInstallTree(root *os.Root, name string) error {
 		statErr = fmt.Errorf("prepared installation file changed before it was persisted: %s", name)
 	}
 	var syncErr error
-	if statErr == nil {
+	if statErr == nil && (runtime.GOOS != "windows" || flags == os.O_RDWR) {
 		syncErr = file.Sync()
 	}
 	closeErr := file.Close()

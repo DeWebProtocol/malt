@@ -94,3 +94,46 @@ func TestRemoteCapabilityRunsPullAndVerifiedApplyWithoutGatewayDTOs(t *testing.T
 		t.Fatalf("apply outcome = %#v", outcome)
 	}
 }
+
+func TestObserveKeepsEditBaseUntilExactAdvance(t *testing.T) {
+	now := time.Now().UTC()
+	remote := &capabilityRemote{
+		binding: nodeapi.DatasetBinding{DatasetID: "d", Branch: "main"},
+		head: nodeapi.ObservedHead{DatasetID: "d", Name: "main", Kind: "main", State: "open",
+			CommitID: "c1", Root: testCID(t, "one").String(), Revision: 1, CreatedAt: now, UpdatedAt: now},
+	}
+	service, err := OpenRemote(t.TempDir()+"/workspace.json", remote, "d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial, err := service.Pull(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.head.CommitID, remote.head.Root, remote.head.Revision = "c2", testCID(t, "two").String(), 2
+	next, err := service.Observe(t.Context())
+	if err != nil || next.Base != initial.Base || next.Remote.Revision != 2 {
+		t.Fatalf("observe changed base: %#v, %v", next, err)
+	}
+	if err := service.AdvanceBase(next.Base, initial.Remote); err == nil {
+		t.Fatal("advanced using a superseded observation")
+	}
+	if err := service.AdvanceBase(next.Base, next.Remote); err != nil {
+		t.Fatal(err)
+	}
+	current, err := service.Status()
+	if err != nil || current.Base != next.Remote {
+		t.Fatalf("advanced workspace = %#v, %v", current, err)
+	}
+	if _, err := service.Stage(testCID(t, "dirty"), current.Base, cid.Undef, "pending edit"); err != nil {
+		t.Fatal(err)
+	}
+	remote.head.CommitID, remote.head.Root, remote.head.Revision = "c3", testCID(t, "three").String(), 3
+	pending, err := service.Observe(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.AdvanceBase(pending.Base, pending.Remote); err == nil {
+		t.Fatal("advanced a pending edit")
+	}
+}

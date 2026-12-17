@@ -25,6 +25,8 @@ type KeySource interface {
 
 type Sync interface {
 	Pull(context.Context) (bucketsync.Workspace, error)
+	Observe(context.Context) (bucketsync.Workspace, error)
+	AdvanceBase(base, observed bucketsync.Head) error
 	Status() (bucketsync.Workspace, error)
 	CurrentBase(cid.Cid) (bucketsync.Head, error)
 	Stage(cid.Cid, bucketsync.Head, cid.Cid, string) (bucketsync.Stash, error)
@@ -34,24 +36,27 @@ type Sync interface {
 }
 
 type Result struct {
-	PlanID              string                 `json:"plan_id,omitempty"`
-	PlanName            string                 `json:"plan_name,omitempty"`
-	Branch              string                 `json:"branch,omitempty"`
-	Source              string                 `json:"source"`
-	Profile             string                 `json:"profile"`
-	KeyEpoch            uint32                 `json:"key_epoch"`
-	EncryptedBytes      int64                  `json:"encrypted_bytes"`
-	SourceFingerprint   string                 `json:"source_fingerprint"`
-	BindingFingerprints map[string]string      `json:"binding_fingerprints,omitempty"`
-	ManifestFingerprint string                 `json:"manifest_fingerprint,omitempty"`
-	ChangedBindings     []string               `json:"changed_bindings,omitempty"`
-	Skipped             bool                   `json:"skipped,omitempty"`
-	Base                bucketsync.Head        `json:"base"`
-	CandidateRoot       string                 `json:"candidate_root"`
-	Push                bucketsync.PushOutcome `json:"push"`
-	CompletedAt         time.Time              `json:"completed_at"`
-	RetriedPending      bool                   `json:"retried_pending,omitempty"`
-	ReconciledPending   bool                   `json:"reconciled_pending,omitempty"`
+	PlanID              string            `json:"plan_id,omitempty"`
+	PlanName            string            `json:"plan_name,omitempty"`
+	Branch              string            `json:"branch,omitempty"`
+	Source              string            `json:"source"`
+	Profile             string            `json:"profile"`
+	KeyEpoch            uint32            `json:"key_epoch"`
+	EncryptedBytes      int64             `json:"encrypted_bytes"`
+	SourceFingerprint   string            `json:"source_fingerprint"`
+	BindingFingerprints map[string]string `json:"binding_fingerprints,omitempty"`
+	ManifestFingerprint string            `json:"manifest_fingerprint,omitempty"`
+	ChangedBindings     []string          `json:"changed_bindings,omitempty"`
+	Skipped             bool              `json:"skipped,omitempty"`
+	Base                bucketsync.Head   `json:"base"`
+	// LocalRoot identifies the tree represented by BindingFingerprints.
+	// A locally computed tree can still be waiting for explicit acceptance.
+	LocalRoot         string                 `json:"local_root,omitempty"`
+	CandidateRoot     string                 `json:"candidate_root"`
+	Push              bucketsync.PushOutcome `json:"push"`
+	CompletedAt       time.Time              `json:"completed_at"`
+	RetriedPending    bool                   `json:"retried_pending,omitempty"`
+	ReconciledPending bool                   `json:"reconciled_pending,omitempty"`
 }
 
 func ValidateSource(source string, protected []string) error {

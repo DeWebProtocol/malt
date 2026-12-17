@@ -84,6 +84,10 @@ func (r *BatchRunner) run(ctx context.Context, operation string, request PlanReq
 			result.Failures = append(result.Failures, newPlanFailure(plan, err))
 			break
 		}
+		scheduled := !request.ScheduledRevision.IsZero()
+		if scheduled && (!plan.Enabled || plan.Every <= 0 || !plan.UpdatedAt.Equal(request.ScheduledRevision) || plan.Watch != (operation == "sync")) {
+			return nil, fmt.Errorf("schedule for %s changed while waiting to run", plan.Name)
+		}
 		service, err := environment.PlanService(plan)
 		if err != nil {
 			causes = append(causes, err)
@@ -100,6 +104,7 @@ func (r *BatchRunner) run(ctx context.Context, operation string, request PlanReq
 		if operation == "sync" {
 			run, err = service.SyncWithOptions(ctx, request.Message, SyncOptions{
 				MergeConflicts: request.MergeConflicts,
+				Watch:          scheduled,
 			})
 		} else {
 			run, err = service.Backup(ctx, request.Message)

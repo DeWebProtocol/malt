@@ -14,5 +14,8 @@ func SyncParent(path string) error {
 		return err
 	}
 	defer directory.Close()
-	return directory.Sync()
+	return SyncDirectory(directory)
 }
+
+// SyncDirectory persists changes through an already pinned directory handle.
+func SyncDirectory(directory *os.File) error { return directory.Sync() }

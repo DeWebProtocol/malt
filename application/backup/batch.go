@@ -8,9 +8,12 @@ import (
 )
 
 type PlanRequest struct {
-	Plans          []string `json:"plans,omitempty"`
-	Message        string   `json:"message,omitempty"`
-	MergeConflicts bool     `json:"merge_conflicts,omitempty"`
+	// Only in-process scheduler calls carry a plan revision. The batch
+	// runner rechecks it after acquiring its lock and reloading the catalog.
+	ScheduledRevision time.Time `json:"-"`
+	Plans             []string  `json:"plans,omitempty"`
+	Message           string    `json:"message,omitempty"`
+	MergeConflicts    bool      `json:"merge_conflicts,omitempty"`
 }
 
 type PlanRun struct {

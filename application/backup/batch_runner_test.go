@@ -42,6 +42,7 @@ type batchTestService struct {
 	syncErr      error
 	calls        []string
 	merge        []bool
+	watch        []bool
 	closes       int
 	closeErr     error
 }
@@ -59,6 +60,7 @@ func (s *batchTestService) Backup(_ context.Context, message string) (*Result, e
 func (s *batchTestService) SyncWithOptions(_ context.Context, message string, opts SyncOptions) (*Result, error) {
 	s.calls = append(s.calls, "sync:"+message)
 	s.merge = append(s.merge, opts.MergeConflicts)
+	s.watch = append(s.watch, opts.Watch)
 	return s.syncResult, s.syncErr
 }
 
