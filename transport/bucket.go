@@ -52,7 +52,7 @@ type BucketFormat struct {
 
 func (f BucketFormat) validate() error {
 	if f.Layout != BucketLayoutFlatV1 && f.Layout != BucketLayoutRootedV1 {
-		return fmt.Errorf("unsupported Bucket layout %q", f.Layout)
+		return fmt.Errorf("unsupported layout %q", f.Layout)
 	}
 	switch f.Encryption {
 	case "":
