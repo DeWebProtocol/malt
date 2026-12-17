@@ -54,6 +54,8 @@ jobs:
         run: go mod download
       - name: Run tests
         run: go test ./...
+      - name: Check shared storage and publication under the race detector
+        run: go test -race -p=2 -parallel=2 -timeout=15m ./storage/... ./node/... ./gateway
       - name: Run vet
         run: go vet ./...
       - name: Build runtime
@@ -78,3 +80,19 @@ jobs:
         env:
           GOOS: ${{ matrix.goos }}
         run: go test -run '^$' -exec=true ./...
+
+  storage-windows:
+    name: Persistent node storage (Windows)
+    needs: namespace-gate
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      GOMAXPROCS: "2"
+      GOWORK: "off"
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -count=1 -p=2 -parallel=2 -timeout=10m ./storage/kv/badger ./storage/arctable/versioned ./node/... ./gateway

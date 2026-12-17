@@ -17,6 +17,7 @@ import (
 
 type SyncOptions struct {
 	MergeConflicts bool
+	Watch          bool
 }
 
 // Sync preserves local changes before pulling. It leaves same-binding
@@ -29,6 +30,12 @@ func (s *PlanService) Sync(ctx context.Context, message string) (*Result, error)
 // conservative plaintext three-way merge for a branched candidate, and then
 // installs only a locally accepted final branch root.
 func (s *PlanService) SyncWithOptions(ctx context.Context, message string, opts SyncOptions) (*Result, error) {
+	if opts.Watch {
+		if opts.MergeConflicts {
+			return nil, fmt.Errorf("watch cannot automatically resolve conflicts")
+		}
+		return s.watch(ctx, message)
+	}
 	result, err := s.Backup(ctx, message)
 	if err != nil {
 		if !errors.Is(err, ErrBackupConflict) {
@@ -44,7 +51,7 @@ func (s *PlanService) SyncWithOptions(ctx context.Context, message string, opts 
 		if mergeErr := s.mergeBranchedCandidate(ctx, root); mergeErr != nil {
 			return result, mergeErr
 		}
-		result, err = s.Backup(ctx, message)
+		result, err = s.backup(ctx, message, resolvedBackup)
 		if err != nil {
 			return result, err
 		}
@@ -67,17 +74,67 @@ func (s *PlanService) SyncWithOptions(ctx context.Context, message string, opts 
 	if err != nil {
 		return result, err
 	}
-	if err := s.installBindings(ctx, root, result.BindingFingerprints); err != nil {
+	return s.installSync(ctx, root, result)
+}
+
+// watch holds the plan lease across the local scan and the remote check.
+// Observations must not advance the base of a directory whose replacement
+// is still waiting for acceptance, or whose contents changed during the pull.
+func (s *PlanService) watch(ctx context.Context, message string) (*Result, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, err := filelock.Acquire(s.lockPath, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = unlock() }()
+	result, err := s.backupLocked(ctx, message, watchBackup)
+	if err != nil {
 		return result, err
 	}
-	fingerprints, err := s.bindingFingerprints(ctx)
+	workspace, err := s.sync.Observe(ctx)
+	if err != nil {
+		return result, err
+	}
+	if len(workspace.Stashes) != 0 {
+		return result, ErrPendingWorkspace
+	}
+	localCandidate, err := rootCID(result.CandidateRoot)
+	if err != nil {
+		return result, err
+	}
+	root, err := s.checkObservedRoot(workspace, localCandidate)
+	if err != nil {
+		return result, err
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if root.String() != result.LocalRoot {
+		result.Skipped = false
+		if _, err := s.installSync(ctx, root, result); err != nil {
+			return result, err
+		}
+	} else if result.Skipped {
+		if err := s.history.RecordResult(s.plan.ID, *result); err != nil {
+			return result, err
+		}
+	}
+	if !workspace.Initialized || workspace.Base != workspace.Remote {
+		if err := s.sync.AdvanceBase(workspace.Base, workspace.Remote); err != nil {
+			return result, err
+		}
+	}
+	return result, nil
+}
+
+func (s *PlanService) installSync(ctx context.Context, root cid.Cid, result *Result) (*Result, error) {
+	fingerprints, err := s.installBindings(ctx, root, result.BindingFingerprints)
 	if err != nil {
 		return result, err
 	}
 	now := time.Now().UTC()
-	if result == nil {
-		result = &Result{}
-	}
+	result.LocalRoot = root.String()
 	result.PlanID, result.PlanName, result.Branch = s.plan.ID, s.plan.Name, s.plan.Branch
 	result.Source = s.plan.ID
 	result.SourceFingerprint = combinedFingerprint(fingerprints)
@@ -246,7 +303,7 @@ func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid
 		return &ManualMergeError{Checkout: checkout}
 	}
 	cleanupEntries = false
-	if err := (installer{planID: s.plan.ID}).installPrepared(ctx, s.syncTransactionPath(), entries); err != nil {
+	if err := s.installAccepted(ctx, remoteRoot, s.syncTransactionPath(), entries); err != nil {
 		return err
 	}
 	if pending, err := s.history.Pending(); err != nil {
@@ -360,11 +417,14 @@ func (s *PlanService) ResolveConflict(
 			return nil, err
 		}
 	}
+	var remoteRoot string
+	var installed map[string]string
 	if resolution == ConflictKeepRemote {
 		root, err := s.acceptedObservedRootWithLock(ctx)
 		if err != nil {
 			return nil, err
 		}
+		remoteRoot = root.String()
 		s.mu.Lock()
 		unlock, err := filelock.Acquire(s.lockPath, 10*time.Second)
 		if err != nil {
@@ -373,7 +433,7 @@ func (s *PlanService) ResolveConflict(
 		}
 		fingerprints, fingerprintErr := s.bindingFingerprints(ctx)
 		if fingerprintErr == nil {
-			fingerprintErr = s.installBindings(ctx, root, fingerprints)
+			installed, fingerprintErr = s.installBindings(ctx, root, fingerprints)
 		}
 		_ = unlock()
 		s.mu.Unlock()
@@ -385,19 +445,15 @@ func (s *PlanService) ResolveConflict(
 		return nil, err
 	}
 	if resolution == ConflictKeepRemote {
-		fingerprints, err := s.bindingFingerprints(ctx)
-		if err != nil {
-			return nil, err
-		}
 		manifestFingerprint, err := s.manifestFingerprint()
 		if err != nil {
 			return nil, err
 		}
 		result := &Result{
 			PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch,
-			Source: s.plan.ID, Profile: encryptedfs.ProfileID,
-			SourceFingerprint:   combinedFingerprint(fingerprints),
-			BindingFingerprints: fingerprints, ManifestFingerprint: manifestFingerprint,
+			Source: s.plan.ID, Profile: encryptedfs.ProfileID, LocalRoot: remoteRoot,
+			SourceFingerprint:   combinedFingerprint(installed),
+			BindingFingerprints: installed, ManifestFingerprint: manifestFingerprint,
 			CompletedAt: time.Now().UTC(),
 		}
 		if err := s.history.RecordResult(s.plan.ID, *result); err != nil {
@@ -405,7 +461,7 @@ func (s *PlanService) ResolveConflict(
 		}
 		return result, nil
 	}
-	return s.Backup(ctx, message)
+	return s.backup(ctx, message, resolvedBackup)
 }
 
 func (s *PlanService) installManualConflictCheckout(ctx context.Context) (resultErr error) {
@@ -531,10 +587,10 @@ func (s *PlanService) clearConflictState() error {
 	return nil
 }
 
-func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expectedFingerprints map[string]string) (resultErr error) {
+func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expectedFingerprints map[string]string) (installed map[string]string, resultErr error) {
 	journalPath := s.syncTransactionPath()
 	if err := (installer{planID: s.plan.ID}).recoverInstallTransaction(journalPath); err != nil {
-		return err
+		return nil, err
 	}
 	entries := make([]installTransactionEntry, 0, len(s.plan.Bindings))
 	cleanupStaging := true
@@ -546,39 +602,45 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 
 	dataset, err := s.loadDataset(ctx, root)
 	if err != nil {
-		return fmt.Errorf("load encrypted filesystem for synchronization: %w", err)
+		return nil, fmt.Errorf("load encrypted filesystem for synchronization: %w", err)
 	}
 	if err := validateDatasetForPlan(dataset.manifest, s.plan); err != nil {
-		return err
+		return nil, err
 	}
+	installed = make(map[string]string, len(s.plan.Bindings))
 	for _, binding := range s.plan.Bindings {
 		entry, err := prepareInstallEntry(binding.Name, binding.Source, ".malt-sync-")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		entry.ExpectedFingerprint = expectedFingerprints[binding.ID]
 		entries = append(entries, entry)
 		parent, err := openInstallRoot(entry)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if err := parent.root.Mkdir(parent.next, 0o700); err != nil {
 			_ = parent.Close()
-			return err
+			return nil, err
 		}
 		nextRoot, err := parent.root.OpenRoot(parent.next)
 		if err != nil {
 			_ = parent.Close()
-			return err
+			return nil, err
 		}
 		_ = parent.Close()
 		restoreErr := s.filesystem.RestoreBindingRoot(ctx, dataset, binding.ID, nextRoot, s.keyResolver())
+		// Hash the staged tree under its final display name. A local edit
+		// after the rename must be detected on the next poll.
+		if restoreErr == nil {
+			installed[binding.ID], restoreErr = fingerprintPinnedSource(ctx, nextRoot, filepath.Base(entry.Destination))
+		}
 		closeErr := nextRoot.Close()
 		if restoreErr != nil || closeErr != nil {
 			if restoreErr == nil {
 				restoreErr = closeErr
 			}
-			return fmt.Errorf("prepare synchronized binding %s: %w", binding.Name, restoreErr)
+			return nil, fmt.Errorf("prepare synchronized binding %s: %w", binding.Name, restoreErr)
 		}
 	}
 
@@ -586,16 +648,40 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 		info, err := os.Lstat(entries[i].Destination)
 		if err == nil {
 			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-				return fmt.Errorf("binding destination is not a safe directory: %s", entries[i].Destination)
+				return nil, fmt.Errorf("binding destination is not a safe directory: %s", entries[i].Destination)
 			}
 			entries[i].HadCurrent = true
 			continue
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return err
+			return nil, err
+		}
+		if entries[i].ExpectedFingerprint != "" {
+			return nil, fmt.Errorf("binding destination disappeared during synchronization: %s", entries[i].Destination)
 		}
 	}
 
 	cleanupStaging = false
-	return (installer{planID: s.plan.ID}).installPrepared(ctx, journalPath, entries)
+	return installed, s.installAccepted(ctx, root, journalPath, entries)
+}
+
+// installAccepted takes ownership of staged entries. All downloads and
+// decryption have finished before entering the trust promotion fence.
+func (s *PlanService) installAccepted(ctx context.Context, root cid.Cid, journalPath string, entries []installTransactionEntry) error {
+	alias := PlanRootAlias(s.plan.BucketID, s.plan.Branch)
+	started := false
+	matched, err := s.roots.CompleteIfAccepted(alias, root, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		started = true
+		return (installer{planID: s.plan.ID}).installPrepared(ctx, journalPath, entries)
+	})
+	if err == nil && !matched {
+		err = fmt.Errorf("%w: accepted root for %s changed while preparing %s, retry the operation", ErrUnacceptedRoot, alias, root)
+	}
+	if !started {
+		return cleanupInstallError(err, entries)
+	}
+	return err
 }

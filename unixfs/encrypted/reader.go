@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dewebprotocol/malt-client/internal/durablefile"
 	"github.com/dewebprotocol/malt-client/unixfs"
 	unixfsmodel "github.com/dewebprotocol/malt-client/unixfs/model"
 	"github.com/dewebprotocol/malt-core/engine"
@@ -510,7 +511,7 @@ func (r *Reader) restoreDirectory(ctx context.Context, dataset *DatasetView, dir
 	}
 	var syncErr error
 	if statErr == nil {
-		syncErr = directoryHandle.Sync()
+		syncErr = durablefile.SyncDirectory(directoryHandle)
 	}
 	closeErr := directoryHandle.Close()
 	return errors.Join(statErr, syncErr, closeErr)

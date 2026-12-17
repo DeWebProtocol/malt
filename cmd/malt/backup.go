@@ -92,14 +92,18 @@ var (
 	scheduleEvery   string
 	scheduleMessage string
 	scheduleEnabled bool
+	scheduleWatch   bool
 )
 
 var backupScheduleSetCmd = &cobra.Command{
 	Use:   "set <plan>",
 	Short: "Configure automatic backup for an existing plan",
 	Args:  cobra.ExactArgs(1),
-	RunE: func(_ *cobra.Command, args []string) error {
+	RunE: func(cmd *cobra.Command, args []string) error {
 		every, err := time.ParseDuration(scheduleEvery)
+		if scheduleWatch && !cmd.Flags().Changed("every") {
+			every = 30 * time.Second
+		}
 		if err != nil {
 			return fmt.Errorf("invalid backup interval: %w", err)
 		}
@@ -107,7 +111,9 @@ var backupScheduleSetCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		plan, err := store.SetSchedule(args[0], every, scheduleEnabled, scheduleMessage)
+		plan, err := store.SetSchedule(args[0], clientbackup.Schedule{
+			Every: every, Enabled: scheduleEnabled, Message: scheduleMessage, Watch: scheduleWatch,
+		})
 		if err != nil {
 			return err
 		}
@@ -181,6 +187,7 @@ func init() {
 	restoreCmd.Flags().BoolVarP(&restoreYes, "yes", "y", false, "Confirm replacement of an existing safe destination")
 	backupScheduleSetCmd.Flags().StringVar(&scheduleEvery, "every", "24h", "Backup interval (for example 30m or 24h)")
 	backupScheduleSetCmd.Flags().StringVarP(&scheduleMessage, "message", "m", "", "Bucket commit message")
+	backupScheduleSetCmd.Flags().BoolVar(&scheduleWatch, "watch", false, "Watch local files and the remote branch for changes (default 30s, minimum 5s). Only accepted Roots may be installed")
 	backupScheduleSetCmd.Flags().BoolVar(&scheduleEnabled, "enabled", true, "Enable the plan")
 	backupScheduleCmd.AddCommand(backupScheduleSetCmd, backupScheduleListCmd, backupScheduleRemoveCmd)
 	backupCmd.AddCommand(backupScheduleCmd, backupKeyInitCmd, backupKeyRotateCmd)
@@ -255,15 +262,15 @@ func runRestore(cmd *cobra.Command, args []string) (resultErr error) {
 	defer func() { resultErr = errors.Join(resultErr, service.Close()) }()
 	for attempt := 0; attempt < 3; attempt++ {
 		if discover {
-			restored, restoreErr := service.RestoreBranchTo(cmd.Context(), destination, restoreOverwrite)
+			installed, restoreErr := service.RestoreBranchTo(cmd.Context(), destination, restoreOverwrite)
 			if restoreErr == nil {
-				restored, err = store.ImportRestored(restored)
+				restored, err := store.ImportRestored(installed.Plan)
 				if err != nil {
 					return fmt.Errorf("restored plaintext but could not register its local plan: %w", err)
 				}
 				restoredService, baselineErr := buildPlanService(cfg, restored)
 				if baselineErr == nil {
-					_, baselineErr = restoredService.RecordRestoredBaseline(cmd.Context())
+					_, baselineErr = restoredService.RecordRestoredBaseline(cmd.Context(), installed)
 					baselineErr = errors.Join(baselineErr, restoredService.Close())
 				}
 				if baselineErr != nil {

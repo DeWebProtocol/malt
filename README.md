@@ -5,6 +5,8 @@ It accesses local files, maintains local trust and keys, exposes authenticated
 data through local application interfaces, and communicates through replaceable
 transport capabilities built on the
 [MALT Core SDK](https://github.com/DeWebProtocol/malt-core).
+The same binary can [serve a private Bucket](docs/self-hosting.md). Go hosts
+can also embed the node and choose their own KV and blob stores.
 
 This repository is now named `malt`. The product and binary are MALT; the
 background process is the MALT daemon. Its Go module deliberately remains
@@ -21,6 +23,8 @@ authentication core:
 - separate observed-head, candidate-root, and accepted-root policy;
 - application-path parsing and UnixFS materialization;
 - optional IPFS-compatible Merkle DAG UnixFS import;
+- reusable node services for ArcTable persistence, CAS, proof generation
+  and signed Bucket history, with an optional single-owner HTTP listener.
 - transport-mediated access to remote or local storage through Gateway HTTP,
   a durable local CAS, or Gateway-primary/local-cache hybrid CAS policy;
 - durable managed-Bucket base/remote/stash synchronization state;
@@ -76,7 +80,8 @@ promotion still requires the separate local root policy. The current remote
 executor is Gateway HTTP. A durable bounded local CAS and a Gateway-primary,
 CID-verified read-through hybrid CAS are implemented; local-only mode currently
 supports Merkle-DAG import, while native MALT managed-Bucket operations require
-Gateway or hybrid policy. The shared contract also exercises a peer-loopback
+Gateway or hybrid policy. The client CAS setting is independent of starting a
+self-hosted Gateway. The shared contract also exercises a peer-loopback
 adapter without defining a premature P2P wire format. A production P2P network
 transport, encrypted-profile routing through FUSE, and WinFsp remain follow-up
 work; the encrypted profile already exposes verified directory and range-read
@@ -95,17 +100,28 @@ must record the exact runtime and dependency revisions they build.
 
 ## Build
 
-Go 1.26.0 or newer is required.
+Go 1.26.8 or newer is required. To build from the module's declared dependencies,
+run these commands in this repository.
 
 ```bash
-go test ./...
-go vet ./...
-go build -o bin/malt ./cmd/malt
+GOWORK=off go test ./...
+GOWORK=off go vet ./...
+GOWORK=off go build -o bin/malt ./cmd/malt
 ```
+
+## Self-hosted Gateway
+
+Run `malt gateway serve --data <dir> --bucket <id> --token-file <path>`
+to serve one persistent Bucket on loopback (default `127.0.0.1:7447`).
+The token grants owner access. Choose `flat-v1` (default) or
+`--layout rooted-v1` on first use and keep the same Bucket ID and layout
+when reopening the directory. See [Self-hosting](docs/self-hosting.md)
+for setup and client configuration.
 
 ## Quick start
 
-Start a compatible gateway, then initialize the local runtime:
+For a managed Gateway with browser login, initialize the local runtime
+and start the daemon with the following commands.
 
 ```bash
 ./bin/malt init
@@ -333,6 +349,16 @@ unchanged bindings. Fingerprints and source paths stay in local owner-only
 state. The history journals the exact candidate, original base, and frozen
 push identity so a lost response is retried without encrypting another
 snapshot.
+
+By default a scheduled backup runs in one direction. For an existing bound
+encrypted plan, `malt backup schedule set documents --watch --every 30s`
+checks both the local tree and remote branch Head. The daemon installs only
+accepted Roots and leaves conflicts for review. See [Sync watch](docs/sync-watch.md).
+
+To keep a separate local copy, run `malt backup archive <plan> <directory> --root <CID>`.
+Archives contain **plaintext** under `<directory>/<CID>/` and never overwrite
+an existing version. See [Local archives](docs/local-archives.md) for
+the Bucket and `--unixfs` forms.
 
 The keyring keeps one random master key per epoch and derives per-Bucket keys
 in memory, so many Buckets do not require many persisted keys. Export an

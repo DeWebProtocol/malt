@@ -21,6 +21,13 @@ func (p fixedRootPolicy) AcceptedRoot(string) (cid.Cid, error) {
 	return p.root, nil
 }
 
+func (p fixedRootPolicy) CompleteIfAccepted(_ string, expected cid.Cid, operation func() error) (bool, error) {
+	if !p.root.Equals(expected) {
+		return false, nil
+	}
+	return true, operation()
+}
+
 func (fixedRootPolicy) ObserveCandidate(string, cid.Cid, cid.Cid, string) error {
 	return nil
 }
@@ -55,6 +62,21 @@ func (s *fakeSync) Pull(context.Context) (bucketsync.Workspace, error) {
 	s.record("pull")
 	s.workspace.Initialized = true
 	return s.workspace, nil
+}
+
+func (s *fakeSync) Observe(context.Context) (bucketsync.Workspace, error) {
+	s.record("observe")
+	return s.workspace, nil
+}
+
+func (s *fakeSync) AdvanceBase(base, observed bucketsync.Head) error {
+	s.record("advance")
+	if s.workspace.Base != base || s.workspace.Remote != observed || len(s.workspace.Stashes) != 0 {
+		return fmt.Errorf("workspace changed")
+	}
+	s.workspace.Initialized = true
+	s.workspace.Base = observed
+	return nil
 }
 
 func (s *fakeSync) Status() (bucketsync.Workspace, error) {

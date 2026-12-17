@@ -7,8 +7,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-func TestRootCommandExposesClientApplicationsOnly(t *testing.T) {
-	want := []string{"add", "backup", "bucket", "cat", "conflict", "daemon", "init", "login", "merkledag", "mount", "recovery", "resolve", "restore", "rm", "root", "signing-key", "stat", "sync", "unmount", "verify"}
+func TestRootCommandExposesSupportedApplications(t *testing.T) {
+	want := []string{"add", "backup", "bucket", "cat", "conflict", "daemon", "gateway", "init", "login", "merkledag", "mount", "recovery", "resolve", "restore", "rm", "root", "signing-key", "stat", "sync", "unmount", "verify"}
 	var got []string
 	for _, command := range rootCmd.Commands() {
 		if !command.Hidden {
@@ -18,6 +18,28 @@ func TestRootCommandExposesClientApplicationsOnly(t *testing.T) {
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
 		t.Fatalf("public commands = %v, want %v", got, want)
+	}
+}
+
+func TestGatewayHostingRequiresExplicitServe(t *testing.T) {
+	group, _, err := rootCmd.Find([]string{"gateway"})
+	if err != nil || group.Name() != "gateway" || group.Runnable() {
+		t.Fatalf("gateway must be a non-runnable group: %v", err)
+	}
+	serve, _, err := rootCmd.Find([]string{"gateway", "serve"})
+	if err != nil || serve.Parent() != group || serve.Name() != "serve" || !serve.Runnable() {
+		t.Fatalf("missing explicit gateway serve command: %v", err)
+	}
+	for flag, want := range map[string]string{"listen": "127.0.0.1:7447", "layout": "flat-v1"} {
+		if f := serve.Flags().Lookup(flag); f == nil || f.DefValue != want {
+			t.Fatalf("gateway serve --%s must default to %s", flag, want)
+		}
+	}
+	for _, name := range []string{"data", "bucket", "token-file"} {
+		f := serve.Flags().Lookup(name)
+		if f == nil || !slices.Contains(f.Annotations[cobra.BashCompOneRequiredFlag], "true") {
+			t.Fatalf("gateway serve --%s must be required", name)
+		}
 	}
 }
 

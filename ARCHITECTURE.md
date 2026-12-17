@@ -2,10 +2,10 @@
 
 ## Boundary
 
-This repository is the user-controlled local data runtime, not the
-graph-authentication SDK and not a managed Gateway service. A daemon is its
-primary long-running process shape, while the CLI, foreground mode, future GUI,
-and future local API are adapters over the same runtime services.
+This repository contains the user-controlled local runtime and the reusable
+MALT node. The CLI, foreground mode and local API share application services.
+The daemon runs local jobs and mounts. A separate command serves a private
+Bucket using the same node services that a Go host can embed.
 
 It owns:
 
@@ -13,6 +13,8 @@ It owns:
 - trusted/candidate root state and explicit acceptance;
 - managed-Bucket base/remote/stash state and stash-before-fetch synchronization;
 - public `nodeapi` service capabilities shared with Gateway and its HTTP adapter;
+- node authentication, CAS, persistent ArcTable versions and KV adapters.
+- single-owner history and an optional loopback HTTP Gateway.
 - UnixFS path, manifest, fixed-list payload, import, and range-body semantics;
 - IPFS-compatible Merkle DAG UnixFS import as an alternative runtime target;
 - local replay verification for gateway Merkle DAG compatibility reads;
@@ -29,19 +31,38 @@ It depends on `github.com/dewebprotocol/malt-core` for canonical graph types,
 typed query/candidate/batch contracts, local verification, CID rules, and
 commitment implementations. It must not copy or redefine those contracts.
 
-The current implementation uses a Gateway for remote ArcTable materialization,
-proof generation, and mutation execution. Immutable bytes may use Gateway, a
-durable local CAS, or a Gateway-primary/local-cache hybrid policy. Gateway is an
-optional untrusted executor in the target architecture, not a trust authority
-or a permanent prerequisite. The local and hybrid CAS implementations already
-use the same semantic boundary; future peer and local MALT executors must do so
-without changing application, trust, sync, or filesystem layers.
+`nodeapi` owns the transport-independent contract above Core. Clients can
+reach a self-hosted or managed Gateway through `transport.Client`. Local and
+hybrid CAS adapters implement the immutable-byte ports. Clients verify the
+results against their selected Roots regardless of where proofs are computed.
+See [Public Node API](docs/node-api.md) for the capability matrix and shared
+conformance suites.
 
-`nodeapi` owns the transport-independent contract above Core. Gateway implements
-it in process and routes HTTP through its managed node services; local/hybrid
-CAS and `transport.Client` implement the same interfaces. Authentication
-semantics remain Core-owned. See [Public Node API](docs/node-api.md) for the
-capability matrix, managed-policy boundary and shared conformance suites.
+## Embedded node and self-hosting
+
+`node.Open` borrows an exclusively held KV namespace and an optional blob
+store. The caller owns store lifetimes. The node uses the native store for
+blobs by default. Opening a node starts no listener and reads no client trust
+state. Hosts with their own access and publication policies can compose
+`node.Authentication` and `node.NewCAS` with scoped stores.
+
+The single-owner composition binds its history to the owner `self`, Bucket ID
+and layout. Before publication, `node/history` verifies the signed Push,
+checks that any referenced change set is present and prepares the candidate
+Root for publication. It writes the commit, ref and
+receipt in one KV batch. Repeating the operation with the same intent returns
+its receipt. A divergent update from a known base goes to a read-only
+conflict ref. A new writable branch can point at that commit. This mode
+performs no automatic merge.
+
+Durable ArcTable versions retain their physical lineage independently of the
+commit graph. The node materializes the current Head after publication and can
+restore that view on reopen or retry. A stale receipt cannot roll back a
+newer Head. Client acceptance remains a separate local operation.
+
+`malt gateway serve` opens a private Badger store and serves one Bucket on
+loopback using bearer authentication. This process exposes no daemon control
+routes. See [Self-hosting](docs/self-hosting.md).
 
 ## Data flow
 
@@ -56,7 +77,7 @@ UnixFS path / local files
   public nodeapi capability
           |
           v
- Gateway HTTP / Local CAS / Hybrid / future Peer
+ Gateway HTTP (self-hosted or managed) / Local CAS / Hybrid / future Peer
           |
           | result + ProofList + payload bytes
           v
@@ -117,6 +138,7 @@ The dependency direction is deliberate:
 
 ```text
 cmd/malt and internal/daemon -> application use cases
+cmd/malt gateway serve -> gateway -> node -> storage / nodeapi / MALT Core
 application -> unixfs / merkledag / trust narrow ports
 application/backup -> bucketsync / unixfs/encrypted / trusted-root narrow ports
 unixfs     -> MALT core verifier + narrow transport ports
@@ -142,9 +164,9 @@ the complete body on both `Get` and `Has`. `transport/hybrid` is transport-level
 policy: Gateway is the persistence primary, a local CAS is a non-authoritative
 read-through cache, and primary bytes are independently CID-verified before
 return. Cache presence can never satisfy primary `Has`. The default runtime
-configuration remains `gateway`; `local` currently supports local-only
-Merkle-DAG import, and managed native MALT operations reject it until a local
-authentication materializer exists. `nodeapi/nodetest` runs the same CAS
+configuration remains `gateway`. The `local` CAS policy supports local-only
+Merkle-DAG import. Native Bucket clients use `gateway` or `hybrid` even when
+connecting to a server on the same machine. `nodeapi/nodetest` runs the same CAS
 contract against mock, Gateway HTTP, local, hybrid, and a peer-loopback adapter;
 the loopback proves the port boundary without declaring a P2P wire profile.
 
@@ -242,9 +264,10 @@ candidate, original base, message, source, and scheduled-job identity. A
 timeout or lost Gateway response therefore restages idempotently and retries
 the frozen Bucket push rather than producing another encrypted snapshot.
 
-No browser-facing loopback TCP service is opened. A future Web or native GUI
-may use the private management API, but it must not own backup, trust, or key
-policy.
+The daemon exposes its management API only over the private socket or pipe.
+Starting the optional Bucket HTTP server leaves that boundary intact. A GUI
+may use the private management API while backup, trust and key policy remain
+in the runtime.
 
 ## Encrypted filesystem backup boundary
 
@@ -286,7 +309,13 @@ profile; it does not change MALT Core or the existing plaintext semantics of
 
 ## Packages
 
-- `cmd/malt`: CLI and daemon process lifecycle.
+- `cmd/malt`: CLI, daemon and self-hosted Gateway process lifecycle.
+- `node`: authentication and CAS services and single-owner composition.
+  `node/profile` contains native capabilities, `node/httpapi` the shared HTTP
+  values and `node/history` the single-owner signed history.
+- `storage`: backend contracts, KV adapters, ArcTable, CAS, native execution,
+  materialization cache and durable file helpers.
+- `gateway`: single-owner HTTP adapter and loopback server.
 - `application`: reusable trusted-root, UnixFS, and Merkle DAG use cases shared
   by command and daemon adapters.
 - `application/backup`: encrypted MALT-native filesystem, local fingerprint, Bucket
@@ -410,7 +439,7 @@ profile; it does not change MALT Core or the existing plaintext semantics of
 The `internal` packages are not compatibility promises. The public
 `application`, `application/writeback`, `bucketsync`, `cache`, `filesystem/service`,
 `filesystem/staging`, `filesystem/mount`, `journal`, `localapi`, `transport`,
-`trust`, `unixfs`, `unixfs/encrypted`, `unixfs/planner`, and
+`nodeapi`, `node`, `storage`, `gateway`, `trust`, `unixfs`, `unixfs/encrypted`, `unixfs/planner`, and
 `merkledag` packages are the intended pre-release integration surface; their
 profiles remain experimental until a release policy is published.
 Architecture tests fail if production packages import evaluation support, if

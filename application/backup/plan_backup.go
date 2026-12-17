@@ -18,7 +18,19 @@ import (
 	cid "github.com/ipfs/go-cid"
 )
 
-func (s *PlanService) Backup(ctx context.Context, message string) (backupResult *Result, resultErr error) {
+type backupMode uint8
+
+const (
+	ordinaryBackup backupMode = iota
+	watchBackup
+	resolvedBackup
+)
+
+func (s *PlanService) Backup(ctx context.Context, message string) (*Result, error) {
+	return s.backup(ctx, message, ordinaryBackup)
+}
+
+func (s *PlanService) backup(ctx context.Context, message string, mode backupMode) (*Result, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := filelock.Acquire(s.lockPath, 10*time.Second)
@@ -26,7 +38,13 @@ func (s *PlanService) Backup(ctx context.Context, message string) (backupResult 
 		return nil, fmt.Errorf("lock backup plan %s: %w", s.plan.Name, err)
 	}
 	defer func() { _ = unlock() }()
+	return s.backupLocked(ctx, message, mode)
+}
 
+func (s *PlanService) backupLocked(ctx context.Context, message string, mode backupMode) (backupResult *Result, resultErr error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := s.filesystem.RecoverSnapshots(ctx, s.snapshotDirectory()); err != nil {
 		return nil, fmt.Errorf("recover local encrypted filesystem snapshots: %w", err)
 	}
@@ -42,7 +60,7 @@ func (s *PlanService) Backup(ctx context.Context, message string) (backupResult 
 	if err != nil {
 		return nil, err
 	}
-	last, lastManifest, err := s.lastFingerprints()
+	last, err := s.lastBackup()
 	if err != nil {
 		return nil, err
 	}
@@ -50,8 +68,8 @@ func (s *PlanService) Backup(ctx context.Context, message string) (backupResult 
 	if err != nil {
 		return nil, err
 	}
-	changed := changedBindings(s.plan.Bindings, before, last)
-	manifestChanged := manifestFingerprint != lastManifest
+	changed := changedBindings(s.plan.Bindings, before, last.BindingFingerprints)
+	manifestChanged := manifestFingerprint != last.ManifestFingerprint
 	if len(changed) == 0 && !manifestChanged {
 		workspace, err := s.sync.Status()
 		if err != nil {
@@ -70,7 +88,15 @@ func (s *PlanService) Backup(ctx context.Context, message string) (backupResult 
 			PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch,
 			Source: s.plan.ID, Profile: encryptedfs.ProfileID,
 			SourceFingerprint: combinedFingerprint(before), BindingFingerprints: before,
-			ManifestFingerprint: manifestFingerprint, Skipped: true, CompletedAt: now,
+			ManifestFingerprint: manifestFingerprint, Skipped: true, CompletedAt: now, LocalRoot: last.LocalRoot,
+		}
+		// Watch mode reports the combined result only after checking the
+		// remote side, so a failed poll cannot reset its own retry counter.
+		if mode == watchBackup {
+			if last.CandidateRoot == last.LocalRoot {
+				result.CandidateRoot = last.CandidateRoot
+			}
+			return result, nil
 		}
 		if err := s.history.RecordResult(s.plan.ID, *result); err != nil {
 			return result, err
@@ -101,6 +127,20 @@ func (s *PlanService) Backup(ctx context.Context, message string) (backupResult 
 	alias := PlanRootAlias(s.plan.BucketID, s.plan.Branch)
 	accepted, acceptedErr := s.roots.AcceptedRoot(alias)
 	acceptedBase := baseCID.Defined() && acceptedErr == nil && accepted.Equals(baseCID)
+	// A manual sync or backup of a watched plan has the same baseline
+	// requirement as a poll. Only an actual conflict resolution may publish
+	// a replacement tree based on the user's explicit merge decision.
+	if mode == watchBackup || (s.plan.Watch && mode != resolvedBackup) {
+		if last.LocalRoot != workspace.Base.Root {
+			return nil, fmt.Errorf("watch paused for %s: no matching local baseline for branch %s, restore the remote dataset to a separate directory and compare it with your files before publishing", s.plan.Name, s.plan.Branch)
+		}
+		if baseCID.Defined() && !acceptedBase {
+			return nil, &UnacceptedRootError{
+				Plan: s.plan.Name, Alias: alias, Observed: baseCID, Accepted: accepted, Cause: acceptedErr,
+				CandidateRecorded: last.CandidateRoot == workspace.Base.Root,
+			}
+		}
+	}
 	needsUnchangedBindings := len(changed) != len(s.plan.Bindings)
 	if needsUnchangedBindings && !acceptedBase {
 		return nil, &UnacceptedRootError{
@@ -264,7 +304,7 @@ func (s *PlanService) Backup(ctx context.Context, message string) (backupResult 
 		Source: s.plan.ID, Profile: encryptedfs.ProfileID, KeyEpoch: epoch,
 		EncryptedBytes: encryptedBytes, SourceFingerprint: combinedFingerprint(before),
 		BindingFingerprints: cloneFingerprints(before), ChangedBindings: bindingNames(changed),
-		ManifestFingerprint: manifestFingerprint, Base: base, CandidateRoot: candidate.String(),
+		ManifestFingerprint: manifestFingerprint, Base: base, CandidateRoot: candidate.String(), LocalRoot: candidate.String(),
 	}
 	candidateBaseText := ""
 	if candidateBase.Defined() {
@@ -410,19 +450,19 @@ func (s *PlanService) bindingFingerprints(ctx context.Context) (map[string]strin
 	return result, nil
 }
 
-func (s *PlanService) lastFingerprints() (map[string]string, string, error) {
+func (s *PlanService) lastBackup() (*Result, error) {
 	states, err := s.history.Snapshot()
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
-	state := states[s.plan.ID]
-	if state.LastResult == nil {
-		return map[string]string{}, "", nil
+	last := states[s.plan.ID].LastResult
+	if last == nil {
+		return &Result{}, nil
 	}
-	if state.LastResult.Profile != encryptedfs.ProfileID {
-		return nil, "", fmt.Errorf("backup history uses unsupported profile %q", state.LastResult.Profile)
+	if last.Profile != encryptedfs.ProfileID {
+		return nil, fmt.Errorf("backup history uses unsupported profile %q", last.Profile)
 	}
-	return cloneFingerprints(state.LastResult.BindingFingerprints), state.LastResult.ManifestFingerprint, nil
+	return last, nil
 }
 
 func rootCID(raw string) (cid.Cid, error) {

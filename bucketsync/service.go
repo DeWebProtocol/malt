@@ -125,6 +125,16 @@ func OpenRemoteBranch(path string, remote Remote, bucketID, branch string) (*Ser
 // Pull observes the latest remote head. When pending local stashes exist it
 // updates Remote only; their recorded Base is never overwritten.
 func (s *Service) Pull(ctx context.Context) (Workspace, error) {
+	return s.pull(ctx, true)
+}
+
+// Observe records the remote revision without moving the base of a working
+// directory. A watcher can encounter a Head before the user accepts its Root.
+func (s *Service) Observe(ctx context.Context) (Workspace, error) {
+	return s.pull(ctx, false)
+}
+
+func (s *Service) pull(ctx context.Context, advance bool) (Workspace, error) {
 	head, err := s.remote.ObserveHead(ctx)
 	if err != nil {
 		return Workspace{}, err
@@ -142,13 +152,13 @@ func (s *Service) Pull(ctx context.Context) (Workspace, error) {
 	var result Workspace
 	err = s.withState(true, func() error {
 		workspace := s.workspace()
-		workspace.Initialized = true
+		workspace.Initialized = workspace.Initialized || advance
 		remote, err = monotonicHead(workspace.Remote, remote)
 		if err != nil {
 			return fmt.Errorf("merge observed Bucket head: %w", err)
 		}
 		workspace.Remote = remote
-		if !hasPending(workspace.Stashes) {
+		if advance && !hasPending(workspace.Stashes) {
 			workspace.Base, err = monotonicHead(workspace.Base, remote)
 			if err != nil {
 				return fmt.Errorf("merge Bucket base: %w", err)
@@ -160,6 +170,25 @@ func (s *Service) Pull(ctx context.Context) (Workspace, error) {
 		return nil
 	})
 	return result, err
+}
+
+// AdvanceBase selects exactly the previously observed revision after the
+// caller installs it. This does not grant trust or discard pending edits.
+func (s *Service) AdvanceBase(base, observed Head) error {
+	return s.withState(true, func() error {
+		workspace := s.workspace()
+		if workspace.Base != base || workspace.Remote != observed || len(workspace.Stashes) != 0 {
+			return fmt.Errorf("Bucket workspace changed during synchronization")
+		}
+		if next, err := monotonicHead(base, observed); err != nil || next != observed {
+			return fmt.Errorf("cannot advance to stale Bucket observation")
+		}
+		workspace.Initialized = true
+		workspace.Base = observed
+		workspace.UpdatedAt = time.Now().UTC()
+		s.state.Workspaces[s.stateKey] = workspace
+		return nil
+	})
 }
 
 // CurrentBase captures the base metadata before a caller starts materializing

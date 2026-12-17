@@ -471,9 +471,14 @@ func normalizeCLIPlanBranch(value string) (string, error) {
 	return bucketbranch.NormalizeSelector(value)
 }
 
+type scheduledAttempt struct {
+	revision time.Time
+	next     time.Time
+}
+
 func runConfiguredPlanScheduler(ctx context.Context, runner clientbackup.PlanRunner) {
-	nextAttempt := map[string]time.Time{}
-	ticker := time.NewTicker(5 * time.Second)
+	nextAttempt := map[string]scheduledAttempt{}
+	ticker := time.NewTicker(clientbackup.ScheduleTick)
 	defer ticker.Stop()
 	for {
 		runConfiguredPlanSchedulerTick(ctx, runner, nextAttempt)
@@ -485,7 +490,7 @@ func runConfiguredPlanScheduler(ctx context.Context, runner clientbackup.PlanRun
 	}
 }
 
-func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.PlanRunner, nextAttempt map[string]time.Time) {
+func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.PlanRunner, nextAttempt map[string]scheduledAttempt) {
 	cfg, err := loadRuntimeConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "malt daemon: load scheduled backup configuration: %v\n", err)
@@ -506,46 +511,31 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 		if ctx.Err() != nil {
 			return
 		}
-		if !plan.Enabled || plan.Every <= 0 || now.Before(nextAttempt[plan.ID]) {
+		attempt := nextAttempt[plan.ID]
+		if !plan.Enabled || plan.Every <= 0 || (plan.UpdatedAt.Equal(attempt.revision) && now.Before(attempt.next)) {
 			continue
 		}
 		history, err := clientbackup.NewHistory(planHistoryPath(cfg, plan.ID))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "malt daemon: open history for plan %s: %v\n", plan.Name, err)
-			nextAttempt[plan.ID] = now.Add(time.Minute)
+			nextAttempt[plan.ID] = scheduledAttempt{plan.UpdatedAt, now.Add(time.Minute)}
 			continue
 		}
 		states, err := history.Snapshot()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "malt daemon: read history for plan %s: %v\n", plan.Name, err)
-			nextAttempt[plan.ID] = now.Add(time.Minute)
+			nextAttempt[plan.ID] = scheduledAttempt{plan.UpdatedAt, now.Add(time.Minute)}
 			continue
 		}
 		state := states[plan.ID]
-		if state.LastResult != nil && !state.LastResult.CompletedAt.IsZero() &&
-			now.Before(state.LastResult.CompletedAt.Add(plan.Every)) {
-			nextAttempt[plan.ID] = state.LastResult.CompletedAt.Add(plan.Every)
+		if due := clientbackup.NextScheduledAttempt(plan, state); now.Before(due) {
+			nextAttempt[plan.ID] = scheduledAttempt{plan.UpdatedAt, due}
 			continue
 		}
-		if err := history.RecordPlanAttempt(plan.ID, now); err != nil {
-			fmt.Fprintf(os.Stderr, "malt daemon: record attempt for plan %s: %v\n", plan.Name, err)
+		next, err := clientbackup.RunScheduledPlan(ctx, runner, history, plan, state)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "malt daemon: scheduled plan %s failed: %v\n", plan.Name, err)
 		}
-		_, runErr := runner.BackupPlans(ctx, clientbackup.PlanRequest{Plans: []string{plan.ID}, Message: plan.Message})
-		if runErr != nil {
-			if err := history.RecordPlanFailure(plan.ID, time.Now().UTC(), runErr); err != nil {
-				fmt.Fprintf(os.Stderr, "malt daemon: record failure for plan %s: %v\n", plan.Name, err)
-			}
-			fmt.Fprintf(os.Stderr, "malt daemon: automatic backup plan %s failed: %v\n", plan.Name, runErr)
-			delay := plan.Every
-			if delay > 5*time.Minute {
-				delay = 5 * time.Minute
-			}
-			if delay < 30*time.Second {
-				delay = 30 * time.Second
-			}
-			nextAttempt[plan.ID] = now.Add(delay)
-			continue
-		}
-		nextAttempt[plan.ID] = now.Add(plan.Every)
+		nextAttempt[plan.ID] = scheduledAttempt{plan.UpdatedAt, next}
 	}
 }
