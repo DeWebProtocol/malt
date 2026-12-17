@@ -5,7 +5,8 @@
 This repository owns the user-controlled MALT local data runtime: CLI, local
 daemon, accepted-root policy, UnixFS application semantics, Merkle DAG import
 compatibility, pluggable transport capabilities, and payload-byte verification.
-This is the edge node implementation. Reproducible measurement drivers, replay
+It also owns the reusable node and storage implementations and the optional
+single-owner Gateway. Reproducible measurement drivers, replay
 workers, experiment protocols, and accounting policy live in `malt-evaluation`
 and consume public node/runtime capabilities.
 
@@ -18,8 +19,10 @@ and consume public node/runtime capabilities.
   `docs/runtime-module-namespace.md`; a repository rename is not authorization
   to reuse historical Core's module path. The active all-tag GitHub ruleset is
   the primary control; the workflow is defense in depth, not ref protection.
-- Do not add ArcTable/KV persistence or managed gateway policy here; those
-  belong in `gateway`.
+- Keep generic ArcTable, KV, CAS, node execution, and single-owner serving
+  here. Keep hosted accounts, tenant authorization, quotas, and production
+  deployment in the managed Gateway. The runtime must build independently of
+  the managed service.
 - Treat gateway responses as untrusted and verify against caller-selected
   roots locally.
 - Never promote a mutation result to a trusted root without explicit local
@@ -35,6 +38,18 @@ and consume public node/runtime capabilities.
 
 ## Package Ownership
 
+- `storage/` owns backend contracts, KV adapters, ArcTable lineage, CAS,
+  native materialization and proof execution, durable files, and the
+  materialization cache. Preserve typed Root identity and distinguish
+  durable versions from replaceable Head views.
+- `node/` provides reusable authentication and CAS services. `node.Open`
+  composes a single-owner node over caller-owned stores. Keep generic
+  profiles, scope, proof workers, observations and HTTP values under `node/`.
+  `node/history` persists signed commits, refs and Push receipts for one
+  Bucket and owner. Publication never updates client trust.
+- `gateway/` serves the single-owner Bucket HTTP API. Keep it separate from
+  the private daemon control API. Hosts that implement their own authorization
+  and publication policy can compose the node services directly.
 - `nodeapi` owns URL-free, route-free, trust-free semantic ports
   and untrusted authentication/dataset results shared by Gateway, local, peer, and
   hybrid implementations. `nodeapi/nodetest` owns the reusable adapter
@@ -175,6 +190,10 @@ before committing. Also run a Windows cross-build with `GOWORK=off` for changes
 to daemon lifecycle, locking, filesystem, or CLI code. Apply the shared host's
 resource limits to full-module checks. Documentation-only changes require
 relevant content checks and `git diff --check`, not a full Go suite.
+
+For node changes, target `./storage/... ./node/... ./gateway`. Windows
+coverage includes `./storage/kv/badger ./storage/arctable/versioned ./node/... ./gateway`.
+Run managed integration tests in the service's own checkout.
 
 This repository may be a standalone checkout or a pinned submodule of
 `malt-integration`. Follow the parent `AGENTS.md` when present and the

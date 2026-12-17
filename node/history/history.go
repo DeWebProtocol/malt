@@ -1,0 +1,258 @@
+// Package history publishes signed commits for a single owner and Bucket.
+// Callers authenticate the owner and bind a storage scope before using Store.
+// Observing a ref never changes a client's accepted Root.
+package history
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dewebprotocol/malt-client/internal/bucketbranch"
+	"github.com/dewebprotocol/malt-client/nodeapi"
+	"github.com/dewebprotocol/malt-client/storage/kv"
+	cid "github.com/ipfs/go-cid"
+)
+
+var (
+	ErrInvalid  = errors.New("invalid history request")
+	ErrConflict = errors.New("history conflict")
+	ErrNotFound = errors.New("history record not found")
+)
+
+// Roots validates the reachable graph before publication and installs a
+// replaceable, revision-ordered view only after the durable ref changes.
+type Roots interface {
+	HasBlob(context.Context, cid.Cid) (bool, error)
+	PreparePublication(context.Context, cid.Cid) error
+	MaterializeHead(context.Context, string, uint64, cid.Cid) error
+}
+
+const (
+	namespace    = "node/history/"
+	identityKey  = namespace + "identity"
+	refPrefix    = namespace + "refs/"
+	commitPrefix = namespace + "commits/"
+	pushPrefix   = namespace + "pushes/"
+)
+
+type identity struct {
+	Bucket   string
+	Owner    string
+	Layout   string
+	MergeKey string
+}
+
+// Store serializes publication for one locally owned KV namespace. Its owner
+// must open only one Store per namespace and owns the KV and Roots lifetime.
+type Store struct {
+	mu    sync.Mutex
+	kv    kvstore.KVStore
+	roots Roots
+	id    identity
+}
+
+var identifier = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$`)
+
+// Open binds a fresh namespace to one Bucket, owner and layout or verifies
+// the previous binding. Recover any interrupted post-publication installs.
+func Open(ctx context.Context, kv kvstore.KVStore, roots Roots, bucketID, owner, layout string) (*Store, error) {
+	if kv == nil || roots == nil || !identifier.MatchString(bucketID) || !identifier.MatchString(owner) ||
+		(layout != "flat-v1" && layout != "rooted-v1") {
+		return nil, ErrInvalid
+	}
+	s := &Store{kv: kv, roots: roots}
+	err := s.read(ctx, identityKey, &s.id)
+	if errors.Is(err, ErrNotFound) {
+		// Never initialize another identity on top of orphaned history.
+		it := kv.NewIterator(ctx, []byte(namespace), kvstore.PrefixEnd([]byte(namespace)))
+		nonempty, scanErr := it.Next(), it.Err()
+		it.Close()
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if nonempty {
+			return nil, errors.New("missing identity for existing history")
+		}
+		// The signing-info contract requires a pinned merge public key.
+		// This node only preserves conflicts. Keep no merge signing secret.
+		public, _, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			return nil, err
+		}
+		s.id = identity{Bucket: bucketID, Owner: owner, Layout: layout, MergeKey: base64.RawURLEncoding.EncodeToString(public)}
+		batch := kv.Batch()
+		defer batch.Cancel()
+		if err := put(batch, identityKey, s.id); err != nil {
+			return nil, err
+		}
+		if err := put(batch, refPrefix+"main", s.newRef("main", "main")); err != nil {
+			return nil, err
+		}
+		if err := batch.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return s, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s.id.Bucket != bucketID || s.id.Owner != owner || s.id.Layout != layout {
+		return nil, fmt.Errorf("%w: stored Bucket, owner or layout differs", ErrConflict)
+	}
+	if key, err := base64.RawURLEncoding.DecodeString(s.id.MergeKey); err != nil || len(key) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid history merge key")
+	}
+	refs, err := s.Branches(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, ref := range refs {
+		if err := s.install(ctx, ref); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+func (s *Store) SigningInfo() nodeapi.SigningInfo {
+	return nodeapi.SigningInfo{Author: s.id.Owner, MergeKey: s.id.MergeKey, Method: "api_key"}
+}
+
+func put(batch kvstore.Batch, key string, value any) error {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return batch.Put([]byte(key), data)
+}
+
+func (s *Store) read(ctx context.Context, key string, dest any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	data, err := s.kv.Get(ctx, []byte(key))
+	if errors.Is(err, kvstore.ErrNotFound) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dest)
+}
+
+func (s *Store) GetCommit(ctx context.Context, id string) (nodeapi.Commit, error) {
+	var commit nodeapi.Commit
+	if !identifier.MatchString(id) {
+		return commit, ErrInvalid
+	}
+	if err := s.read(ctx, commitPrefix+id, &commit); err != nil {
+		return nodeapi.Commit{}, err
+	}
+	if commit.DatasetID != s.id.Bucket || commit.ID != id || commit.Author != s.id.Owner ||
+		commit.Signer != "client" || nodeapi.VerifyCommit(commit) != nil {
+		return nodeapi.Commit{}, errors.New("invalid stored commit")
+	}
+	return commit, nil
+}
+
+func (s *Store) newRef(name, kind string) nodeapi.ObservedHead {
+	now := time.Now().UTC()
+	return nodeapi.ObservedHead{
+		DatasetID: s.id.Bucket, Name: name, Kind: kind, State: "open",
+		CreatedBy: s.id.Owner, CreatedAt: now, UpdatedAt: now,
+	}
+}
+
+func (s *Store) checkRef(ctx context.Context, name string, ref nodeapi.ObservedHead) error {
+	if ref.Name != name || ref.DatasetID != s.id.Bucket || ref.State != "open" || ref.CreatedBy != s.id.Owner {
+		return errors.New("invalid stored ref identity")
+	}
+	if ref.Kind == "conflict" {
+		if name != s.conflictName(ref.CommitID) || ref.Revision != 1 {
+			return errors.New("invalid stored conflict")
+		}
+	} else if err := nodeapi.ValidateObservedHead(s.id.Bucket, name, ref); err != nil {
+		return err
+	}
+	if ref.CommitID == "" && ref.Kind != "conflict" {
+		return nil
+	}
+	commit, err := s.GetCommit(ctx, ref.CommitID)
+	if err != nil {
+		return fmt.Errorf("read ref target: %w", err)
+	}
+	if ref.Root != commit.Root {
+		return errors.New("stored ref and commit roots differ")
+	}
+	return nil
+}
+
+func (s *Store) getRef(ctx context.Context, name string) (nodeapi.ObservedHead, error) {
+	var result nodeapi.ObservedHead
+	if err := s.read(ctx, refPrefix+name, &result); err != nil {
+		return nodeapi.ObservedHead{}, err
+	}
+	if err := s.checkRef(ctx, name, result); err != nil {
+		return nodeapi.ObservedHead{}, err
+	}
+	return result, nil
+}
+
+// Head accepts selectors for main and named branches. Conflict refs can be
+// inspected via Branches and named explicitly with CreateBranch.
+func (s *Store) Head(ctx context.Context, branch string) (nodeapi.ObservedHead, error) {
+	name, err := bucketbranch.RefName(branch)
+	if err != nil {
+		return nodeapi.ObservedHead{}, ErrInvalid
+	}
+	return s.getRef(ctx, name)
+}
+
+func (s *Store) Branches(ctx context.Context) ([]nodeapi.ObservedHead, error) {
+	start := []byte(refPrefix)
+	it := s.kv.NewIterator(ctx, start, kvstore.PrefixEnd(start))
+	defer it.Close()
+	var refs []nodeapi.ObservedHead
+	var main bool
+	for it.Next() {
+		name, ok := strings.CutPrefix(string(it.Key()), refPrefix)
+		if !ok {
+			return nil, kvstore.ErrIteratorOutOfRange
+		}
+		var ref nodeapi.ObservedHead
+		if err := json.Unmarshal(it.Value(), &ref); err != nil {
+			return nil, err
+		}
+		if err := s.checkRef(ctx, name, ref); err != nil {
+			return nil, err
+		}
+		main = main || name == "main"
+		refs = append(refs, ref)
+	}
+	if err := it.Err(); err != nil {
+		return nil, err
+	}
+	if !main {
+		return nil, errors.New("history is missing main")
+	}
+	return refs, nil
+}
+
+func (s *Store) install(ctx context.Context, ref nodeapi.ObservedHead) error {
+	if ref.Root == "" {
+		return nil
+	}
+	root, err := cid.Parse(ref.Root)
+	if err != nil {
+		return err
+	}
+	return s.roots.MaterializeHead(ctx, s.id.Bucket+"/"+ref.Name, ref.Revision, root)
+}
