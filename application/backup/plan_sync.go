@@ -218,7 +218,7 @@ func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid
 		if err != nil {
 			return err
 		}
-		expectedFingerprint, err := FingerprintSource(ctx, binding.Source)
+		expectedFingerprint, err := s.liveFingerprint(ctx, binding.Source)
 		if err != nil {
 			return cleanupInstallError(err, []installTransactionEntry{entry})
 		}
@@ -245,6 +245,10 @@ func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid
 		}
 	}
 	if len(bindingConflicts) != 0 {
+		parents, err := s.mergeParentIndex(ctx, checkoutTemp)
+		if err != nil {
+			return err
+		}
 		if err := cleanupInstallStaging(entries); err != nil {
 			return fmt.Errorf("clean prepared conflict installation: %w", err)
 		}
@@ -262,7 +266,7 @@ func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid
 		checkout := ConflictCheckout{
 			PlanID: s.plan.ID, StashID: stash.ID, Branch: stash.Branch,
 			BaseRoot: stash.Base.Root, LocalRoot: stash.CandidateRoot, RemoteRoot: remoteRoot.String(), RemoteHead: workspace.Remote,
-			Path: checkoutPath, Bindings: bindingConflicts, CreatedAt: time.Now().UTC(),
+			ParentIndexID: parents, Path: checkoutPath, Bindings: bindingConflicts, CreatedAt: time.Now().UTC(),
 		}
 		if err := s.history.SetConflictCheckout(checkout); err != nil {
 			_ = os.RemoveAll(checkoutPath)
@@ -277,11 +281,15 @@ func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid
 			return fmt.Errorf("prepare merged binding %s: %w", binding.Name, err)
 		}
 	}
+	mixed, err := s.mergedIndex(ctx, entries, nil)
+	if err != nil {
+		return err
+	}
 	cleanupEntries = false
 	if err := s.installAccepted(ctx, remoteRoot, s.syncTransactionPath(), entries); err != nil {
 		return err
 	}
-	return s.resolveStash(*stash, workspace.Remote, nil)
+	return s.resolveStash(*stash, workspace.Remote, nil, mixed)
 }
 
 func (s *PlanService) restoreBindingVersion(
@@ -402,11 +410,13 @@ func (s *PlanService) ResolveConflict(
 	if checkout != nil && (checkout.StashID != stash.ID || checkout.LocalRoot != stash.CandidateRoot) {
 		return nil, fmt.Errorf("conflict checkout does not match the selected stash")
 	}
+	var mixed string
 	if resolution == ConflictManual {
 		if checkout == nil || checkout.RemoteRoot != root.String() || checkout.RemoteHead != refs.Remote {
 			return nil, fmt.Errorf("%w: branch advanced beyond the selected merge inputs, preserve your conflict checkout and compare with the latest version", ErrBackupConflict)
 		}
-		if err := s.installManualConflictCheckout(ctx, root); err != nil {
+		mixed, err = s.installManualConflictCheckout(ctx, root, checkout)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -434,26 +444,19 @@ func (s *PlanService) ResolveConflict(
 			BindingFingerprints: installed, ManifestFingerprint: manifestFingerprint,
 			CompletedAt: time.Now().UTC(),
 		}
-		return result, s.resolveStash(*stash, refs.Remote, result)
+		return result, s.resolveStash(*stash, refs.Remote, result, "")
 	}
-	if err := s.resolveStash(*stash, refs.Remote, nil); err != nil {
+	if err := s.resolveStash(*stash, refs.Remote, nil, mixed); err != nil {
 		return nil, err
 	}
 	return s.backupLocked(ctx, message, ordinaryBackup)
 }
 
-func (s *PlanService) installManualConflictCheckout(ctx context.Context, root cid.Cid) (resultErr error) {
-	checkout, err := s.history.Conflict()
-	if err != nil {
-		return err
-	}
-	if checkout == nil {
-		return fmt.Errorf("plan %s has no manual conflict checkout", s.plan.Name)
-	}
+func (s *PlanService) installManualConflictCheckout(ctx context.Context, root cid.Cid, checkout *ConflictCheckout) (indexID string, resultErr error) {
 	conflictRoot := s.lockPath + ".conflicts"
 	inside, err := pathWithin(conflictRoot, checkout.Path)
 	if err != nil || !inside || filepath.Clean(checkout.Path) == filepath.Clean(conflictRoot) {
-		return fmt.Errorf("unsafe backup conflict checkout path")
+		return "", fmt.Errorf("unsafe backup conflict checkout path")
 	}
 	entries := make([]installTransactionEntry, 0, len(s.plan.Bindings))
 	cleanupEntries := true
@@ -468,44 +471,45 @@ func (s *PlanService) installManualConflictCheckout(ctx context.Context, root ci
 		mergedPath := filepath.Join(versions, "merged")
 		currentIsLocal, err := s.sameWorkingTree(ctx, binding.Source, localPath)
 		if err != nil {
-			return err
+			return "", err
 		}
 		currentIsMerged, err := s.sameWorkingTree(ctx, binding.Source, mergedPath)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if currentIsMerged {
 			continue
 		}
 		if !currentIsLocal {
-			return fmt.Errorf(
+			return "", fmt.Errorf(
 				"binding %s changed after conflict checkout; preserve those edits and reconcile them into %s before retrying",
 				binding.Name, mergedPath,
 			)
 		}
 		entry, err := prepareInstallEntry(binding.Name, binding.Source, ".malt-sync-")
 		if err != nil {
-			return err
+			return "", err
 		}
 		entry.Plain = s.plan.Plain()
 		entry.HadCurrent = true
-		entry.ExpectedFingerprint, err = FingerprintSource(ctx, binding.Source)
+		entry.ExpectedFingerprint, err = s.liveFingerprint(ctx, binding.Source)
 		if err != nil {
-			return cleanupInstallError(err, []installTransactionEntry{entry})
+			return "", cleanupInstallError(err, []installTransactionEntry{entry})
 		}
 		entries = append(entries, entry)
 		if matches, err := s.sameWorkingTree(ctx, binding.Source, localPath); err != nil || !matches {
-			return errors.Join(err, fmt.Errorf("binding %s changed during manual resolution", binding.Name))
+			return "", errors.Join(err, fmt.Errorf("binding %s changed during manual resolution", binding.Name))
 		}
 		if err := copyPlaintextTree(ctx, mergedPath, entry.Next); err != nil {
-			return fmt.Errorf("prepare resolved binding %s: %w", binding.Name, err)
+			return "", fmt.Errorf("prepare resolved binding %s: %w", binding.Name, err)
 		}
 	}
-	if len(entries) == 0 {
-		return nil
+	indexID, err = s.mergedIndex(ctx, entries, checkout)
+	if err != nil || len(entries) == 0 {
+		return indexID, err
 	}
 	cleanupEntries = false
-	return s.installAccepted(ctx, root, s.syncTransactionPath(), entries)
+	return indexID, s.installAccepted(ctx, root, s.syncTransactionPath(), entries)
 }
 
 func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expectedFingerprints map[string]string, indexID *string) (installed map[string]string, resultErr error) {
@@ -605,6 +609,16 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 // installAccepted takes ownership of staged entries. All downloads and
 // decryption have finished before entering the trust promotion fence.
 func (s *PlanService) installAccepted(ctx context.Context, root cid.Cid, journalPath string, entries []installTransactionEntry) error {
+	for i := range entries {
+		if journalPath != s.syncTransactionPath() || !entries[i].HadCurrent {
+			continue
+		}
+		view, err := s.liveProjection(ctx, entries[i].Destination)
+		if err != nil {
+			return cleanupInstallError(err, entries)
+		}
+		entries[i].projectCheckout(view)
+	}
 	alias := PlanRootAlias(s.plan.BucketID, s.plan.Branch)
 	started := false
 	matched, err := s.roots.CompleteIfAccepted(alias, root, func() error {

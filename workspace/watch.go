@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"maps"
 	"path/filepath"
 	"sync/atomic"
 	"time"
@@ -24,12 +25,14 @@ const (
 // quiet watch periodically requires a full scan, and no event grants permission
 // to publish or replace a file.
 type Watch struct {
-	planID   string
-	roots    []string
-	source   *fsnotify.Watcher
-	done     chan struct{}
-	pending  atomic.Uint32
-	lastScan time.Time
+	planID    string
+	roots     []string
+	source    *fsnotify.Watcher
+	done      chan struct{}
+	pending   atomic.Uint32
+	lastEvent atomic.Int64
+	pruned    map[string]struct{}
+	lastScan  time.Time
 }
 
 func NewWatch(planID string, roots []string) *Watch {
@@ -74,6 +77,11 @@ func (w *Watch) subscribe(ctx context.Context) error {
 				}
 				return nil
 			}
+			if path != root {
+				if _, excluded := w.pruned[path]; excluded {
+					return fs.SkipDir
+				}
+			}
 			count++
 			if count > maxWatchDirs {
 				return fmt.Errorf("workspace watch limit reached")
@@ -99,6 +107,7 @@ func (w *Watch) collect(source *fsnotify.Watcher) {
 			if !ok {
 				return
 			}
+			w.lastEvent.Store(time.Now().UnixNano())
 			// Renames and removals may invalidate a watch. A newly created
 			// directory could already contain children. Resubscribe before
 			// the next complete scan instead of trusting partial coverage.
@@ -121,6 +130,7 @@ type poll struct {
 	watch   *Watch
 	idle    bool
 	scanned atomic.Bool
+	pruned  atomic.Pointer[map[string]struct{}]
 }
 
 // Begin runs on the scheduler goroutine. Consume notifications before the
@@ -145,6 +155,10 @@ func (w *Watch) Begin(ctx context.Context, now time.Time) (context.Context, func
 		}
 		if p.scanned.Load() {
 			w.lastScan = now
+			if dirs := p.pruned.Load(); dirs != nil && !maps.Equal(w.pruned, *dirs) {
+				w.pruned = *dirs
+				w.pending.Or(rebuild)
+			}
 		}
 	}
 }
@@ -162,4 +176,22 @@ func Scanned(ctx context.Context, planID string) {
 	if p, _ := ctx.Value(pollKey{}).(*poll); p != nil && p.watch.planID == planID {
 		p.scanned.Store(true)
 	}
+}
+
+// SetPruned narrows subscriptions on the next rebuild. Only a successful
+// scan can supply exclusions, never a pattern alone: ignored subtrees can
+// still contain tracked files. Watching the parent catches renames and a
+// periodic full scan recalibrates coverage when local rules change.
+func SetPruned(ctx context.Context, planID string, dirs []string) {
+	p, _ := ctx.Value(pollKey{}).(*poll)
+	if p == nil || p.watch.planID != planID {
+		return
+	}
+	set := make(map[string]struct{}, len(dirs))
+	for _, name := range dirs {
+		if filepath.IsAbs(name) {
+			set[filepath.Clean(name)] = struct{}{}
+		}
+	}
+	p.pruned.Store(&set)
 }

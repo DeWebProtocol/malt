@@ -41,6 +41,11 @@ func TestBackupBindRequiresRestoreForNonemptyBranch(t *testing.T) {
 			}
 			cfg.Gateway.BaseURL, cfg.Gateway.APIKey = "https://example.test", "test"
 			cfg.Backup.PlansPath = filepath.Join(dir, "plans.json")
+			cfg.Backup.HistoryDir = filepath.Join(dir, "history")
+			cfg.Workspace.Ignore.GlobalFile = filepath.Join(dir, "ignore")
+			if err := config.InstallIgnoreDefaults(cfg.Workspace.Ignore.GlobalFile, false); err != nil {
+				t.Fatal(err)
+			}
 			cfg.Workspace.StatePath = filepath.Join(dir, "workspace.json")
 			if err := config.Write(cfgFile, cfg); err != nil {
 				t.Fatal(err)

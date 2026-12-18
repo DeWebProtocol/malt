@@ -65,7 +65,7 @@ func (p *installRoot) planCheckout(ctx context.Context, entry *installTransactio
 		entry.InstalledFingerprint = plaintextNodeFingerprint(after)
 		return nil
 	}
-	before, err := p.nodes(ctx, p.destination)
+	before, err := p.liveNodes(ctx, entry)
 	if err != nil {
 		return err
 	}
@@ -73,6 +73,9 @@ func (p *installRoot) planCheckout(ctx context.Context, entry *installTransactio
 	// Explicit restores can replace the destination as a unit. Sync and
 	// conflict resolution must leave unchanged working files in place.
 	if strings.HasPrefix(p.staging, ".malt-sync-") {
+		if err := protectLocalPaths(before, after, entry.omitted); err != nil {
+			return err
+		}
 		entry.Checkout = diffCheckout(before, after, entry.Plain)
 		if len(entry.Checkout.Changes) > 0 {
 			// Both installation and rollback need exclusive links. Detect
@@ -136,6 +139,9 @@ func diffCheckout(before, after map[string]*treeNode, plain bool) *checkoutDelta
 // file while the scanner is still checking another subtree.
 func (p *installRoot) applyCheckout(ctx context.Context, entry installTransactionEntry) error {
 	d := entry.Checkout
+	if err := p.checkBusy(ctx, entry); err != nil {
+		return err
+	}
 	for _, c := range d.Changes {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -159,7 +165,7 @@ func (p *installRoot) applyCheckout(ctx context.Context, entry installTransactio
 			}
 		}
 	}
-	installed, err := plaintextContentFingerprintRoot(ctx, p.root, p.destination)
+	installed, err := p.liveDigest(ctx, &entry)
 	if err != nil {
 		return err
 	}

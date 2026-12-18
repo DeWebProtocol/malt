@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dewebprotocol/malt-client/internal/filelock"
+	"github.com/dewebprotocol/malt-client/workspace"
 	cid "github.com/ipfs/go-cid"
 )
 
@@ -23,6 +24,8 @@ type PlanRootPolicy interface {
 }
 
 type PlanServiceOptions struct {
+	Ignore           *workspace.IgnoreConfig
+	Watch            workspace.WatchConfig
 	Plan             Plan
 	LockPath         string
 	Keys             KeySource
@@ -38,6 +41,8 @@ type PlanServiceOptions struct {
 // maps one directory to its root. An encrypted plan maps bindings to
 // opaque tokens and keeps their path names in an encrypted manifest.
 type PlanService struct {
+	ignore           *workspace.IgnoreConfig
+	watch            workspace.WatchConfig
 	mu               sync.Mutex
 	plan             Plan
 	lockPath         string
@@ -75,7 +80,18 @@ func newPlanService(opts PlanServiceOptions, release func() error) (*PlanService
 	if (!opts.Plan.Plain() && opts.Keys == nil) || opts.Sync == nil || opts.Filesystem == nil || opts.History == nil || opts.Roots == nil {
 		return nil, fmt.Errorf("backup plan requires synchronization, a filesystem, history, trusted-root policy and keys for encrypted Buckets")
 	}
+	if err := opts.Watch.Validate(); err != nil {
+		return nil, err
+	}
+	if opts.Ignore != nil {
+		cfg := *opts.Ignore
+		opts.Ignore = &cfg
+		if cfg.GlobalFile != "" {
+			opts.Protected = append(append([]string(nil), opts.Protected...), cfg.GlobalFile)
+		}
+	}
 	return &PlanService{
+		ignore: opts.Ignore, watch: opts.Watch,
 		plan: clonePlan(opts.Plan), lockPath: opts.LockPath,
 		keys: opts.Keys, sync: opts.Sync, filesystem: opts.Filesystem, history: opts.History,
 		roots:            opts.Roots,

@@ -42,12 +42,16 @@ func (s *PlanService) profile() string {
 }
 
 func indexTree(ctx context.Context, root *os.Root, name string, plain bool) (string, workspace.Tree, error) {
+	return indexSelection(ctx, root, name, plain, nil)
+}
+
+func indexSelection(ctx context.Context, root *os.Root, name string, plain bool, include func(string) bool) (string, workspace.Tree, error) {
 	tree := make(workspace.Tree)
 	chunkSize := 0
 	if plain {
 		chunkSize = model.DefaultChunkSize
 	}
-	fingerprint, err := visitPinnedSource(ctx, root, name, func(path string, info os.FileInfo, reader io.Reader) error {
+	fingerprint, err := visitSelection(ctx, root, name, include, func(path string, info os.FileInfo, reader io.Reader) error {
 		if !utf8.ValidString(path) {
 			return fmt.Errorf("path cannot be represented in the workspace index")
 		}
@@ -68,7 +72,7 @@ func indexTree(ctx context.Context, root *os.Root, name string, plain bool) (str
 	return fingerprint, tree, err
 }
 
-func (s *PlanService) scan(ctx context.Context) (map[string]string, workspace.Index, error) {
+func (s *PlanService) scan(ctx context.Context, p planProjection) (map[string]string, workspace.Index, error) {
 	fingerprints := make(map[string]string)
 	index := make(workspace.Index)
 	for _, b := range s.plan.Bindings {
@@ -79,7 +83,7 @@ func (s *PlanService) scan(ctx context.Context) (map[string]string, workspace.In
 		if err != nil {
 			return nil, nil, err
 		}
-		fp, tree, err := indexTree(ctx, root, name, s.plan.Plain())
+		fp, tree, err := indexSelection(ctx, root, name, s.plan.Plain(), p.views[b.ID].filter())
 		if err = errors.Join(err, root.Close()); err != nil {
 			return nil, nil, fmt.Errorf("scan binding %s: %w", b.Name, err)
 		}
@@ -146,7 +150,11 @@ func (s *PlanService) WorkspaceStatus(ctx context.Context) (WorkspaceStatus, err
 	if err != nil {
 		return state, err
 	}
-	_, current, err := s.scan(ctx)
+	projection, err := s.inspect(ctx, old)
+	if err != nil {
+		return state, err
+	}
+	_, current, err := s.scan(ctx, projection)
 	if err != nil {
 		return state, err
 	}
@@ -189,7 +197,7 @@ func (s *PlanService) Commit(ctx context.Context, message string) (*Result, erro
 	return s.backup(ctx, message, localCommit)
 }
 
-// Push never scans the live directory. It can only replay the frozen request.
+// Push rechecks local rules but can only replay the frozen request.
 func (s *PlanService) Push(ctx context.Context) (*Result, error) {
 	unlock, err := s.lockWorkspace()
 	if err != nil {
@@ -218,7 +226,7 @@ func (s *PlanService) pollUnchanged(ctx context.Context) (*Result, error) {
 		return nil, err
 	}
 	last, err := s.lastBackup()
-	if err != nil || last.LocalRoot == "" || last.IndexID == "" {
+	if err != nil || last.LocalRoot == "" || last.IndexID == "" || last.ForceSnapshot {
 		return nil, err
 	}
 	if fp, err := s.manifestFingerprint(); err != nil || fp != last.ManifestFingerprint {

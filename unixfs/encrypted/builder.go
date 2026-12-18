@@ -46,6 +46,9 @@ type builder struct {
 }
 
 type BindingSource struct {
+	// Include restricts this local snapshot to preselected slash-relative
+	// paths. It is not encoded into the encrypted dataset.
+	Include     func(relative string) bool
 	DatasetID   string
 	DatasetName string
 	Branch      string
@@ -95,6 +98,7 @@ type DatasetBuildResult struct {
 }
 
 type buildStats struct {
+	include         func(string) bool
 	files           int
 	directories     int
 	encryptedBytes  int64
@@ -177,7 +181,7 @@ func (b *builder) PrepareBinding(ctx context.Context, request BindingSource) (Pr
 		return PreparedBinding{}, fmt.Errorf("resolve encrypted UnixFS source fingerprint name: %w", err)
 	}
 	key := bindingKey(request.BucketKey, request.DatasetID, request.Branch, request.BindingID)
-	stats := &buildStats{sourceName: filepath.Base(absSource), sourceHash: sha256.New()}
+	stats := &buildStats{include: request.Include, sourceName: filepath.Base(absSource), sourceHash: sha256.New()}
 	root, err := b.buildDirectory(ctx, directoryBuildContext{
 		datasetID: request.DatasetID, branch: request.Branch, bindingID: request.BindingID,
 		root: sourceRoot, relativePath: "", epoch: request.Epoch, key: key,
@@ -328,6 +332,9 @@ func (b *builder) buildDirectory(ctx context.Context, current directoryBuildCont
 			return cid.Undef, err
 		}
 		name := child.Name()
+		if stats.include != nil && !stats.include(path.Join(current.relativePath, name)) {
+			continue
+		}
 		if err := validateEntryName(name); err != nil {
 			return cid.Undef, fmt.Errorf("project encrypted UnixFS path %s: %w", path.Join(current.relativePath, name), err)
 		}
@@ -585,8 +592,10 @@ func writeSourceFingerprintNode(stats *buildStats, relative string, info fs.File
 	writeSourceFingerprintField(stats.sourceHash, []byte(filepath.ToSlash(displayPath)))
 	var metadata [24]byte
 	binary.BigEndian.PutUint64(metadata[0:8], uint64(info.Mode()))
-	binary.BigEndian.PutUint64(metadata[8:16], uint64(info.Size()))
-	binary.BigEndian.PutUint64(metadata[16:24], uint64(info.ModTime().UnixNano()))
+	if stats.include == nil || !info.IsDir() {
+		binary.BigEndian.PutUint64(metadata[8:16], uint64(info.Size()))
+		binary.BigEndian.PutUint64(metadata[16:24], uint64(info.ModTime().UnixNano()))
+	}
 	_, _ = stats.sourceHash.Write(metadata[:])
 }
 

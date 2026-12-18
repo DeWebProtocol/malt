@@ -101,6 +101,8 @@ func init() {
 	backupBindCmd.Flags().StringVar(&bindPlanName, "plan", "", "Backup plan display name")
 	backupBindCmd.Flags().BoolVar(&bindMerge, "merge", false, "Explicitly add this directory to an existing plan on the same branch")
 	backupBindCmd.Flags().BoolVar(&bindCreateBranch, "create-branch", false, "Create the selected explicit branch when it does not exist")
+	backupBindCmd.Flags().Bool("preview", false, "Show the local ignore preview without creating a branch or binding")
+	backupBindCmd.Flags().Bool("yes", false, "Skip the interactive binding prompt")
 	_ = backupBindCmd.MarkFlagRequired("bucket")
 	backupCmd.AddCommand(backupBindCmd, backupListCmd)
 	syncCmd.Flags().BoolVar(&backupForeground, "foreground", false, "Run without the daemon (advanced bypass)")
@@ -120,6 +122,9 @@ func runBackupBind(cmd *cobra.Command, args []string) error {
 	}
 	configPath, err := runtimeConfigPath()
 	if err != nil {
+		return err
+	}
+	if err := localruntime.ValidateGlobalIgnorePath(configPath, cfg); err != nil {
 		return err
 	}
 	if err := clientbackup.ValidateSource(source, configuredProtectedPaths(cfg, configPath)); err != nil {
@@ -155,8 +160,22 @@ func runBackupBind(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, bound, err := store.FindTarget(bucketValue.ID, branch)
+	existing, bound, err := store.FindTarget(bucketValue.ID, branch)
 	if err != nil {
+		return err
+	}
+	local := ""
+	if bound {
+		local = localruntime.PlanIgnorePath(cfg, existing.ID)
+	}
+	preview, err := clientbackup.PreviewBinding(cmd.Context(), source, cfg.Workspace.Ignore, local)
+	if err != nil {
+		return fmt.Errorf("preview workspace ignore rules: %w", err)
+	}
+	if only, _ := cmd.Flags().GetBool("preview"); only {
+		return writeWorkspaceJSON(cmd, preview)
+	}
+	if err := confirmBindingPreview(cmd, preview); err != nil {
 		return err
 	}
 	if err := ensureBucketBranch(cmd.Context(), selected, branch, bindCreateBranch, bound); err != nil {
@@ -170,15 +189,15 @@ func runBackupBind(cmd *cobra.Command, args []string) error {
 		}
 	}
 	plan, binding, err := store.Bind(clientbackup.BindRequest{
-		PlanName: bindPlanName, BucketID: bucketValue.ID, BucketName: bucketValue.Name,
+		InitialIgnoreDigest: preview.Digest,
+		PlanName:            bindPlanName, BucketID: bucketValue.ID, BucketName: bucketValue.Name,
 		Layout: string(bucketValue.Layout), Encryption: string(bucketValue.Encryption),
 		Branch: branch, BindingName: bindName, Source: source, Merge: bindMerge,
 	})
 	if err != nil {
 		return err
 	}
-	printJSON(map[string]any{"plan": plan, "binding": binding})
-	return nil
+	return writeWorkspaceJSON(cmd, map[string]any{"plan": plan, "binding": binding, "ignore_preview": preview})
 }
 
 func resolveBackupBindingSource(raw string) (string, error) {

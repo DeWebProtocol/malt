@@ -21,6 +21,9 @@ func pathWithin(root, target string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if !strings.EqualFold(filepath.VolumeName(absRoot), filepath.VolumeName(absTarget)) {
+		return false, nil
+	}
 	relative, err := filepath.Rel(absRoot, absTarget)
 	if err != nil {
 		return false, err

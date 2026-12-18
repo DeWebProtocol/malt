@@ -229,7 +229,16 @@ func sameTreeNode(left, right *treeNode) bool {
 }
 
 func (s *PlanService) sameWorkingTree(ctx context.Context, left, right string) (bool, error) {
-	leftNodes, err := scanPlaintextTree(ctx, left)
+	view, err := s.liveProjection(ctx, left)
+	if err != nil {
+		return false, err
+	}
+	root, _, err := openPinnedSource(left)
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	leftNodes, err := scanManagedNodes(ctx, root, view.omitted)
 	if err != nil {
 		return false, err
 	}
@@ -287,6 +296,10 @@ func plaintextContentFingerprintRoot(ctx context.Context, parent *os.Root, relat
 }
 
 func scanPlaintextRoot(ctx context.Context, root *os.Root) (map[string]*treeNode, error) {
+	return scanManagedNodes(ctx, root, nil)
+}
+
+func scanManagedNodes(ctx context.Context, root *os.Root, omitted map[string]bool) (map[string]*treeNode, error) {
 	result := map[string]*treeNode{}
 	var walk func(string) error
 	walk = func(directoryPath string) error {
@@ -311,6 +324,9 @@ func scanPlaintextRoot(ctx context.Context, root *os.Root) (map[string]*treeNode
 			relative := child.Name()
 			if directoryPath != "" {
 				relative = filepath.Join(directoryPath, relative)
+			}
+			if omitted[filepath.ToSlash(relative)] {
+				continue
 			}
 			info, err := root.Lstat(relative)
 			if err != nil {

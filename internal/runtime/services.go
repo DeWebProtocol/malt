@@ -115,6 +115,9 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 			return nil, err
 		}
 	}
+	if err := ValidateGlobalIgnorePath(s.configPath, cfg); err != nil {
+		return nil, err
+	}
 	remoteOptions, err := RequiredGatewayOptions(cfg, plan.BucketID, plan.Branch)
 	if err != nil {
 		return nil, err
@@ -171,7 +174,7 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 	if err != nil {
 		return nil, err
 	}
-	operationLock := statePath + ".operation.lock"
+	operationLock := planOperationLock(cfg, plan.ID)
 	planStore, err := s.PlanStore(cfg)
 	if err != nil {
 		return nil, err
@@ -191,10 +194,11 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 		statePath, statePath+".lock", operationLock,
 		operationLock+".sync-transaction.json", operationLock+".restore-transaction.json",
 		operationLock+".conflicts", operationLock+".encrypted-snapshots",
-		operationLock+".index", operationLock+".outbox",
+		operationLock+".index", operationLock+".outbox", PlanIgnorePath(cfg, plan.ID),
 	)
 	service, resultErr = clientbackup.NewPlanServiceWithRelease(clientbackup.PlanServiceOptions{
 		Plan: plan, LockPath: operationLock, Keys: keys, Sync: syncer,
+		Ignore: &cfg.Workspace.Ignore, Watch: cfg.Workspace.Watch,
 		Filesystem: filesystem, History: history, Roots: roots,
 		Protected: protected, RestoreProtected: restoreProtected,
 	}, blocks.Close)
@@ -223,6 +227,7 @@ func ProtectedPaths(configPath string, cfg *clientconfig.Config) []string {
 		cfg.Backup.PlansPath,
 		cfg.Backup.HistoryDir,
 		cfg.Workspace.StatePath,
+		cfg.Workspace.Ignore.GlobalFile,
 		cfg.Daemon.StatePath,
 		cfg.Daemon.SocketPath,
 		cfg.Daemon.SocketPath + ".pid",
@@ -241,6 +246,29 @@ func ProtectedPaths(configPath string, cfg *clientconfig.Config) []string {
 		}
 	}
 	return paths
+}
+
+// ValidateGlobalIgnorePath keeps an accidental alias to config, credentials
+// or runtime state out of both the rule reader and the global reset command.
+func ValidateGlobalIgnorePath(configPath string, cfg *clientconfig.Config) error {
+	if cfg == nil || cfg.Workspace.Ignore.GlobalFile == "" {
+		return fmt.Errorf("global ignore path is required")
+	}
+	protected := *cfg
+	protected.Workspace.Ignore.GlobalFile = ""
+	if err := clientbackup.ValidateSource(cfg.Workspace.Ignore.GlobalFile, ProtectedPaths(configPath, &protected)); err != nil {
+		return fmt.Errorf("invalid global ignore path: %w", err)
+	}
+	return nil
+}
+
+func planOperationLock(cfg *clientconfig.Config, planID string) string {
+	return PlanHistoryPath(cfg, planID) + ".operation.lock"
+}
+
+// PlanIgnorePath locates an override file outside the bound directories.
+func PlanIgnorePath(cfg *clientconfig.Config, planID string) string {
+	return planOperationLock(cfg, planID) + ".ignore"
 }
 
 func PlanHistoryPath(cfg *clientconfig.Config, planID string) string {

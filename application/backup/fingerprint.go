@@ -69,6 +69,13 @@ func fingerprintPinnedSource(ctx context.Context, root *os.Root, displayName str
 // The visitor consumes regular-file bytes from the same pinned handle that
 // supplies the snapshot fingerprint. Never reopen a user path to index it.
 func visitPinnedSource(ctx context.Context, root *os.Root, displayName string, visit func(relative string, info os.FileInfo, body io.Reader) error) (string, error) {
+	return visitSelection(ctx, root, displayName, nil, visit)
+}
+
+// Pin the same projection for hashing, indexing and both snapshot builders.
+// Directory size and mtime include untracked children, so a projected tree
+// commits to its selected entries and permissions instead.
+func visitSelection(ctx context.Context, root *os.Root, displayName string, include func(string) bool, visit func(string, os.FileInfo, io.Reader) error) (string, error) {
 	if root == nil || displayName == "" {
 		return "", fmt.Errorf("fingerprint backup source: pinned source is incomplete")
 	}
@@ -77,6 +84,9 @@ func visitPinnedSource(ctx context.Context, root *os.Root, displayName string, v
 	walk = func(relative string) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if relative != "" && include != nil && !include(filepath.ToSlash(relative)) {
+			return nil
 		}
 		rootName := relative
 		if rootName == "" {
@@ -93,8 +103,10 @@ func visitPinnedSource(ctx context.Context, root *os.Root, displayName string, v
 		writeFingerprintField(hash, []byte(filepath.ToSlash(displayPath)))
 		var metadata [24]byte
 		binary.BigEndian.PutUint64(metadata[0:8], uint64(info.Mode()))
-		binary.BigEndian.PutUint64(metadata[8:16], uint64(info.Size()))
-		binary.BigEndian.PutUint64(metadata[16:24], uint64(info.ModTime().UnixNano()))
+		if include == nil || !info.IsDir() {
+			binary.BigEndian.PutUint64(metadata[8:16], uint64(info.Size()))
+			binary.BigEndian.PutUint64(metadata[16:24], uint64(info.ModTime().UnixNano()))
+		}
 		_, _ = hash.Write(metadata[:])
 		if visit != nil && !info.Mode().IsRegular() {
 			if err := visit(relative, info, nil); err != nil {

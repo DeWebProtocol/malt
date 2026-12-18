@@ -55,11 +55,14 @@ type Plan struct {
 // opaque authenticated token in a Plan. The token is derived at snapshot time
 // and never persisted as authority in this local configuration.
 type Binding struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Source    string    `json:"source"`
-	PathName  string    `json:"path_name"`
-	CreatedAt time.Time `json:"created_at"`
+	// Local policy at bind time, persisted before the first scheduled scan.
+	// This field is never included in the published dataset manifest.
+	InitialIgnoreDigest string    `json:"initial_ignore_digest,omitempty"`
+	ID                  string    `json:"id"`
+	Name                string    `json:"name"`
+	Source              string    `json:"source"`
+	PathName            string    `json:"path_name"`
+	CreatedAt           time.Time `json:"created_at"`
 }
 
 type planFile struct {
@@ -184,16 +187,17 @@ func (s *PlanStore) FindTarget(bucketID, branch string) (Plan, bool, error) {
 }
 
 type BindRequest struct {
-	Layout      string
-	Encryption  string
-	PlanName    string
-	BucketID    string
-	BucketName  string
-	Branch      string
-	BindingName string
-	Source      string
-	PathName    string
-	Merge       bool
+	InitialIgnoreDigest string
+	Layout              string
+	Encryption          string
+	PlanName            string
+	BucketID            string
+	BucketName          string
+	Branch              string
+	BindingName         string
+	Source              string
+	PathName            string
+	Merge               bool
 }
 
 func (s *PlanStore) Bind(request BindRequest) (Plan, Binding, error) {
@@ -300,7 +304,8 @@ func (s *PlanStore) Bind(request BindRequest) (Plan, Binding, error) {
 			return err
 		}
 		binding = Binding{
-			ID: bindingID, Name: request.BindingName, Source: source,
+			InitialIgnoreDigest: request.InitialIgnoreDigest,
+			ID:                  bindingID, Name: request.BindingName, Source: source,
 			PathName: request.PathName, CreatedAt: now,
 		}
 		plan.Bindings = append(plan.Bindings, binding)

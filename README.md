@@ -251,6 +251,7 @@ the format so missing keys cannot silently turn encryption off.
 ./bin/malt bucket create documents
 ./bin/malt bucket create projects --layout rooted-v1
 ./bin/malt bucket create private --encryption e2ee
+./bin/malt backup bind ~/Documents --bucket documents --preview
 ./bin/malt backup bind ~/Documents --bucket documents
 ./bin/malt backup bind ~/Private --bucket private
 ./bin/malt backup list
@@ -264,6 +265,26 @@ profile. To bind another directory to that plan use `malt backup bind
 ~/Pictures --bucket private --merge`. For a separate working tree select
 a different writable branch. New bindings cannot initialize a workspace
 over an existing remote tree. Restore it to a separate directory first.
+
+### Choose which files enter the workspace
+
+Preview a binding before creating it. New local files follow editable
+global defaults in `~/.malt-client/ignore`, project `.gitignore` and
+`.maltignore` files, a local `.stignore` at the binding root and any
+device-specific plan overrides. Already tracked files stay tracked.
+Check project exclusions carefully if you also need to back up files
+such as `.env` or generated datasets.
+
+```bash
+./bin/malt workspace ignore list documents
+./bin/malt workspace ignore check documents reports/debug.log
+./bin/malt workspace ignore preview documents
+```
+
+Changed rules require local review before publication. Approving a rule
+change leaves a frozen commit intact, even if it contains newly excluded
+files. See [Ignore rules and review](docs/sync-watch.md#ignore-rules-and-review)
+for precedence, approval and examples.
 
 ### Inspect, stage and publish
 
@@ -293,6 +314,8 @@ work. A confirmed publication can still require local Root acceptance.
 
 Backup publishes local updates only. Sync also observes the remote Head
 and checks out an accepted version. Unchanged files stay in place.
+Staging waits for changed files to settle. A local Office owner file
+can delay a checkout that would displace the open document.
 Checkout of an existing tree requires a volume with hard links. Changed
 originals remain beside the binding under `.malt-previous-*/previous/`.
 These local recovery files contain plaintext. Review them and close any

@@ -41,20 +41,22 @@ type installTransaction struct {
 }
 
 type installTransactionEntry struct {
-	Plain                bool           `json:"-"` // affects planning only, never replay
-	Name                 string         `json:"name"`
-	Destination          string         `json:"destination"`
-	Staging              string         `json:"staging"`
-	Next                 string         `json:"next"`
-	Rollback             string         `json:"rollback"`
-	ParentPin            string         `json:"parent_pin"`
-	ParentToken          string         `json:"parent_token"`
-	ExpectedFingerprint  string         `json:"expected_fingerprint,omitempty"`
-	OriginalFingerprint  string         `json:"original_fingerprint,omitempty"`
-	InstalledFingerprint string         `json:"installed_fingerprint"`
-	HadCurrent           bool           `json:"had_current"`
-	Phase                string         `json:"phase"`
-	Checkout             *checkoutDelta `json:"checkout,omitempty"`
+	fingerprintOmitted   map[string]bool // working-tree projection before checkout
+	omitted              map[string]bool // planning only, recovery uses the recorded delta
+	Plain                bool            `json:"-"` // affects planning only, never replay
+	Name                 string          `json:"name"`
+	Destination          string          `json:"destination"`
+	Staging              string          `json:"staging"`
+	Next                 string          `json:"next"`
+	Rollback             string          `json:"rollback"`
+	ParentPin            string          `json:"parent_pin"`
+	ParentToken          string          `json:"parent_token"`
+	ExpectedFingerprint  string          `json:"expected_fingerprint,omitempty"`
+	OriginalFingerprint  string          `json:"original_fingerprint,omitempty"`
+	InstalledFingerprint string          `json:"installed_fingerprint"`
+	HadCurrent           bool            `json:"had_current"`
+	Phase                string          `json:"phase"`
+	Checkout             *checkoutDelta  `json:"checkout,omitempty"`
 }
 
 type installRoot struct {
@@ -328,7 +330,7 @@ func (i installer) installPrepared(ctx context.Context, journalPath string, entr
 		}
 		if entry.HadCurrent {
 			if entry.ExpectedFingerprint != "" {
-				actual, err := fingerprintRootedDirectory(ctx, parent.root, parent.destination, filepath.Base(entry.Destination))
+				actual, err := parent.checkFingerprint(ctx, entry)
 				if err != nil {
 					_ = parent.Close()
 					return fail(fmt.Errorf("recheck %s before installation: %w", entry.Name, err))
@@ -338,7 +340,7 @@ func (i installer) installPrepared(ctx context.Context, journalPath string, entr
 					return fail(fmt.Errorf("%s changed after backup; its synchronized snapshot was not installed", entry.Name))
 				}
 			}
-			currentFingerprint, err := plaintextContentFingerprintRoot(ctx, parent.root, parent.destination)
+			currentFingerprint, err := parent.liveDigest(ctx, entry)
 			if err != nil {
 				_ = parent.Close()
 				return fail(fmt.Errorf("fingerprint %s before installation: %w", entry.Name, err))

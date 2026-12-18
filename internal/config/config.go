@@ -13,6 +13,7 @@ import (
 	"github.com/dewebprotocol/malt-client/internal/durablefile"
 	"github.com/dewebprotocol/malt-client/internal/securefile"
 	"github.com/dewebprotocol/malt-client/internal/strictjson"
+	"github.com/dewebprotocol/malt-client/workspace"
 )
 
 const (
@@ -50,7 +51,9 @@ type GatewayConfig struct {
 }
 
 type WorkspaceConfig struct {
-	StatePath string `json:"state_path"`
+	Ignore    workspace.IgnoreConfig `json:"ignore"`
+	Watch     workspace.WatchConfig  `json:"watch"`
+	StatePath string                 `json:"state_path"`
 }
 
 type DaemonConfig struct {
@@ -91,7 +94,11 @@ func Default() (*Config, error) {
 			SocketPath: filepath.Join(root, "client.sock"),
 			StatePath:  filepath.Join(root, "roots.json"),
 		},
-		Workspace: WorkspaceConfig{StatePath: filepath.Join(root, "buckets.json")},
+		Workspace: WorkspaceConfig{
+			StatePath: filepath.Join(root, "buckets.json"),
+			Ignore:    workspace.DefaultIgnoreConfig(filepath.Join(root, "ignore")),
+			Watch:     workspace.DefaultWatchConfig(),
+		},
 		Backup: BackupConfig{
 			KeyringPath: filepath.Join(root, "backup-keys.json"),
 			HistoryDir:  filepath.Join(root, "backup-history"),
@@ -225,6 +232,14 @@ func (c *Config) applyDefaults() {
 	if c.Workspace.StatePath == "" {
 		c.Workspace.StatePath = defaults.Workspace.StatePath
 	}
+	// Config.Load starts with defaults, so explicit false values in the
+	// JSON file survive. Config.Write can also start with a partial struct.
+	if c.Workspace.Ignore == (workspace.IgnoreConfig{}) {
+		c.Workspace.Ignore = defaults.Workspace.Ignore
+	}
+	if c.Workspace.Watch == (workspace.WatchConfig{}) {
+		c.Workspace.Watch = defaults.Workspace.Watch
+	}
 	if c.Backup.KeyringPath == "" {
 		c.Backup.KeyringPath = defaults.Backup.KeyringPath
 	}
@@ -269,6 +284,23 @@ func (c *Config) Validate() error {
 	}
 	if c.Workspace.StatePath == "" {
 		return fmt.Errorf("Bucket workspace state path is required")
+	}
+	// Resolve paths once at config load so daemon and CLI agree even
+	// when they start with different working directories.
+	path := c.Workspace.Ignore.GlobalFile
+	if strings.HasPrefix(path, "~/") || strings.HasPrefix(path, "~"+string(filepath.Separator)) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return fmt.Errorf("resolve workspace.ignore.global_file: %w", err)
+		}
+		path = filepath.Join(home, path[2:])
+	}
+	if !filepath.IsAbs(path) || strings.ContainsRune(path, 0) || filepath.Clean(path) == filepath.VolumeName(path)+string(filepath.Separator) {
+		return fmt.Errorf("workspace.ignore.global_file must be an absolute file path or start with ~/")
+	}
+	c.Workspace.Ignore.GlobalFile = filepath.Clean(path)
+	if err := c.Workspace.Watch.Validate(); err != nil {
+		return err
 	}
 	if c.Backup.KeyringPath == "" || c.Backup.HistoryDir == "" || c.Backup.PlansPath == "" {
 		return fmt.Errorf("backup keyring, history directory, and plans paths are required")
