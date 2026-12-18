@@ -101,11 +101,11 @@ func TestIgnoreCLIWorkspaceRulesAndBindingPreview(t *testing.T) {
 		case "GET /v1/buckets":
 			body = `{"buckets":[` + metadata + `]}`
 		case "GET /v1/buckets/docs":
-		case "GET /v1/buckets/docs/head":
+		case "GET /v1/buckets/docs/branches":
 			if !allowHead {
 				t.Fatal("preview tried to change workspace refs")
 			}
-			body = `{"bucket_id":"docs","name":"main","kind":"main","state":"open","revision":0}`
+			body = `{"revision":1,"branches":[{"bucket_id":"docs","name":"main","kind":"main","state":"open","revision":0}]}`
 		default:
 			t.Fatalf("unexpected request %s", req.URL)
 		}

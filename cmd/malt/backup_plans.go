@@ -178,13 +178,14 @@ func runBackupBind(cmd *cobra.Command, args []string) error {
 	if err := confirmBindingPreview(cmd, preview); err != nil {
 		return err
 	}
-	if err := ensureBucketBranch(cmd.Context(), selected, branch, bindCreateBranch, bound); err != nil {
-		return err
+	if bound || branch != "main" {
+		if err := ensureBucketBranch(cmd.Context(), selected, branch, bindCreateBranch, bound); err != nil {
+			return err
+		}
 	}
 	if !bound {
-		// ensureBucketBranch verified a zero-revision empty branch. Pin that
-		// base now. A peer may publish before this device's first backup.
-		if err := localruntime.PinEmptyWorkspace(cfg, selected); err != nil {
+		// Pin the empty base now. A peer may publish before our first backup.
+		if err := localruntime.PinEmptyWorkspace(cmd.Context(), cfg, selected); err != nil {
 			return err
 		}
 	}

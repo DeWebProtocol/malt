@@ -89,6 +89,71 @@ func (c client) request(t *testing.T, op string, marker byte, base nodeapi.Obser
 	})
 }
 
+type readCount uint64
+
+func (n *readCount) Spend(work uint64) error {
+	*n += readCount(work)
+	return nil
+}
+
+func TestFetchRefsIncludesConflictsWithoutMovingMain(t *testing.T) {
+	ctx := t.Context()
+	db := memory.New()
+	defer db.Close()
+	s := openHistory(t, db, new(fakeRoots))
+	remote, err := s.Branch("main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := remote.(nodeapi.RefReader)
+	start, err := reader.FetchRefs(ctx, 0)
+	if err != nil || start.Revision != 1 || len(start.Branches) != 1 || start.Branches[0].Name != "main" {
+		t.Fatalf("initial snapshot = %+v, %v", start, err)
+	}
+	c := newClient(t)
+	first, err := s.Push(ctx, c.request(t, "first", 1, start.Branches[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := reader.FetchRefs(ctx, start.Revision)
+	if err != nil || before.Revision != 2 || len(before.Branches) != 1 || before.Branches[0] != first.Head {
+		t.Fatalf("main snapshot = %+v, %v", before, err)
+	}
+	stale := c.request(t, "second", 2, start.Branches[0])
+	result, err := s.Push(ctx, stale)
+	if err != nil || result.Status != "branched" || result.Branch == nil {
+		t.Fatalf("conflict = %+v, %v", result, err)
+	}
+	after, err := reader.FetchRefs(ctx, before.Revision)
+	if err != nil || after.Revision != 3 || !reflect.DeepEqual(after.Branches, []nodeapi.ObservedHead{*result.Branch, first.Head}) {
+		t.Fatalf("conflict snapshot = %+v, %v", after, err)
+	}
+	if _, err := s.Push(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	var reads readCount
+	current, err := reader.FetchRefs(kvstore.WithReadWorkBudget(ctx, &reads), after.Revision)
+	if err != nil || current.Revision != after.Revision || !current.Unchanged || current.Branches != nil || reads != 1 {
+		t.Fatalf("poll after replay = %+v, reads = %d, %v", current, reads, err)
+	}
+	named, err := s.CreateBranch(ctx, "feature", result.Branch.CommitID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateBranch(ctx, "feature", first.Head.CommitID); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate branch = %v", err)
+	}
+	updated, err := s.Push(ctx, c.request(t, "edit", 3, named))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = openHistory(t, db, new(fakeRoots))
+	reopened, err := s.FetchRefs(ctx, after.Revision)
+	if err != nil || reopened.Revision != 5 || !reflect.DeepEqual(reopened.Branches, []nodeapi.ObservedHead{*result.Branch, updated.Head, first.Head}) {
+		t.Fatalf("named branch after restart = %+v, %v", reopened, err)
+	}
+}
+
 func TestConcurrentPublicationAndConflictNaming(t *testing.T) {
 	ctx := t.Context()
 	roots := new(fakeRoots)

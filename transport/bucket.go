@@ -309,6 +309,25 @@ func (c *Client) BucketHead(ctx context.Context) (*BucketRef, error) {
 	return &result, nil
 }
 
+// FetchRefs checks the complete ref set, including conflicts which never move main.
+func (c *Client) FetchRefs(ctx context.Context, since uint64) (*nodeapi.RefSnapshot, error) {
+	if err := c.requireSelectedBucket(); err != nil {
+		return nil, err
+	}
+	route := c.bucketRoute("/branches")
+	if since != 0 {
+		route += fmt.Sprintf("?since=%d", since)
+	}
+	var refs nodeapi.RefSnapshot
+	if err := c.doTenant(ctx, http.MethodGet, route, nil, &refs); err != nil {
+		return nil, err
+	}
+	if err := refs.Validate(c.bucketID, since); err != nil {
+		return nil, err
+	}
+	return &refs, nil
+}
+
 func (c *Client) BucketBranches(ctx context.Context) ([]BucketRef, error) {
 	if err := c.requireSelectedBucket(); err != nil {
 		return nil, err

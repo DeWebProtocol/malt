@@ -18,8 +18,8 @@ func newWorkspaceCommand() *cobra.Command {
 	}
 	group.AddCommand(newWorkspaceIgnoreCommand())
 	for _, action := range []struct{ name, help string }{
-		{"status", "Show local changes and the last observed remote revision"},
-		{"fetch", "Observe the remote head without changing local files or their base"},
+		{"status", "Show local changes and the last fetched Bucket branches"},
+		{"fetch", "Refresh all Bucket refs without changing local files or their base"},
 		{"commit", "Record a signed local snapshot without publishing it"},
 		{"push", "Recheck ignore rules and publish the frozen local commit"},
 	} {

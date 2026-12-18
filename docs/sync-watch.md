@@ -38,8 +38,11 @@ malt workspace push documents
 
 - Status compares the working tree with the local index. Paths are relative
   to a binding ID. Check `malt backup list` for the corresponding directory.
-- Fetch updates the remote tracking reference and records an observation.
-  It leaves the working tree, accepted Root and edit base unchanged.
+- Fetch updates all remote tracking refs and records the selected branch as
+  an observation. It leaves the working tree, accepted Root and edit base
+  unchanged. The top-level `revision` belongs to the selected branch.
+  `refs.revision` covers the entire Bucket, including named and conflict
+  branches. A new conflict can change only the latter.
 - Commit records the index, local blocks, locally computed authentication
   candidates and signed publication request. The first publication
   initializes the workspace online, including the signing author.
@@ -50,7 +53,10 @@ malt workspace push documents
   rebuilding it. A retry after a lost response uses
   its original parent, signature and operation ID. Publishing requires
   the authenticated author of the commit. An acknowledged remote change
-  can still await local acceptance.
+  can still await local acceptance. A follow-up Fetch refreshes all refs
+  after a fast-forward, merge or conflict. If `push.fetch_error` is present,
+  repeat `malt workspace fetch <plan>` to refresh the last snapshot. The
+  acknowledged Push remains complete.
 - `malt backup` and `malt sync` combine these steps. A scheduled backup
   only publishes. Enabling watch replaces the one-way schedule for the
   selected plan. Both scheduled modes can publish an existing pending commit.
@@ -251,7 +257,15 @@ New files created while editing the merge result are subject to the local
 ignore rules. The original local branch remains available. A server-generated
 merge is a separate operation.
 
-If paths conflict, run `malt conflict list` and inspect the reported
+Watch checks the Bucket revision even if main has not moved. When a device
+comes back online, the next successful poll refreshes the cached branches.
+Use `malt workspace fetch <plan>` for an immediate refresh. Both
+`malt workspace status <plan>` and `malt conflict list` read the last
+snapshot offline. The `remote_conflict_branches` list can include branches
+from other devices and preserved versions after local resolution. Only a
+local conflict stash can be resolved in this working tree.
+
+If paths conflict locally, run `malt conflict list` and inspect the reported
 `base`, `local`, `remote` and `merged` directories. The editable copy
 includes independent changes from both sides and starts with the local
 choice at conflicting paths. Resolve those paths in `merged` before running `malt conflict resolve documents --manual`. A changed

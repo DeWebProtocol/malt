@@ -225,14 +225,26 @@ New code constructs it with `OpenRemote` or `OpenRemoteBranch` and a
 `nodeapi.DatasetBranch`. The former `Open`/`OpenBranch` Gateway-DTO adapter is removed.
 Call `CurrentBase` before materializing local work, then `Stage` the candidate
 against that captured commit/root/revision. `Push` refuses unstaged candidates,
-calls `ObserveHead` without changing the stash, leaves it pending across network
-failures, and submits the original base with a stable push ID. `Pull` updates
+observes the selected branch without changing the stash, leaves it pending
+until publication is confirmed, and submits the original base with a stable
+push ID. `Pull` updates
 the observed remote head but does not replace a base while pending stashes
 exist. The message and change-set fields are frozen before the first network
 attempt and reused after response loss or process restart; a retry that
 explicitly supplies different values fails locally. Malformed push responses
 leave the durable stash pending. This metadata is distinct from the accepted
 root policy in package `trust`.
+
+The HTTP transport and local history branch implement `nodeapi.RefReader`.
+`FetchRefs(ctx, 0)` returns a complete Bucket snapshot. Pass its revision
+to receive either an updated snapshot or `Unchanged`. The HTTP endpoint is
+`GET /v1/buckets/{bucket}/branches`, with optional `?since=<revision>`.
+The revision advances with every durable ref change, independently of main.
+`bucketsync.Observe` caches complete snapshots across restarts and selects
+the configured branch from them. It uses `ObserveHead` for capabilities
+that only expose a single branch. `PlanService.Fetch` returns a `FetchResult`
+with the selected `Head` and the cached `Refs`. Failed post-publication
+reads appear in `PushOutcome.FetchError` and leave the receipt intact.
 
 Bucket workspace schema version 3 persists branch-qualified workspace keys and
 an explicit boolean `request_frozen` for every stash. Only version 3 is

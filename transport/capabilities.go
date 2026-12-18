@@ -2,10 +2,17 @@ package transport
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 
 	"github.com/dewebprotocol/malt-client/nodeapi"
 )
+
+// RefScope partitions Bucket cursors across HTTP deployments, including
+// separate deployments under different base paths on the same host.
+func (c *Client) RefScope() string {
+	return fmt.Sprintf("http-%x", sha256.Sum256([]byte(c.baseURL)))
+}
 
 // DatasetBinding identifies the logical dataset selected by this Gateway HTTP
 // adapter without exposing its URL or routes to application code.

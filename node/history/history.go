@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"sync"
@@ -36,11 +37,12 @@ type Roots interface {
 }
 
 const (
-	namespace    = "node/history/"
-	identityKey  = namespace + "identity"
-	refPrefix    = namespace + "refs/"
-	commitPrefix = namespace + "commits/"
-	pushPrefix   = namespace + "pushes/"
+	namespace      = "node/history/"
+	identityKey    = namespace + "identity"
+	refRevisionKey = namespace + "ref-revision"
+	refPrefix      = namespace + "refs/"
+	commitPrefix   = namespace + "commits/"
+	pushPrefix     = namespace + "pushes/"
 )
 
 type identity struct {
@@ -56,7 +58,7 @@ type identity struct {
 // Store serializes publication for one locally owned KV namespace. Its owner
 // must open only one Store per namespace and owns the KV and Roots lifetime.
 type Store struct {
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	kv    kvstore.KVStore
 	roots Roots
 	id    identity
@@ -98,6 +100,9 @@ func Open(ctx context.Context, kv kvstore.KVStore, roots Roots, bucketID, owner,
 			return nil, err
 		}
 		if err := put(batch, refPrefix+"main", s.newRef("main", "main")); err != nil {
+			return nil, err
+		}
+		if err := put(batch, refRevisionKey, uint64(1)); err != nil {
 			return nil, err
 		}
 		if err := batch.Commit(ctx); err != nil {
@@ -218,6 +223,55 @@ func (s *Store) Head(ctx context.Context, branch string) (nodeapi.ObservedHead, 
 		return nodeapi.ObservedHead{}, ErrInvalid
 	}
 	return s.getRef(ctx, name)
+}
+
+func (s *Store) refRevision(ctx context.Context) (uint64, error) {
+	var revision uint64
+	if err := s.read(ctx, refRevisionKey, &revision); errors.Is(err, ErrNotFound) {
+		// An existing namespace without a counter starts at its first snapshot.
+		return 1, nil
+	} else if err != nil {
+		return 0, err
+	}
+	if revision == 0 {
+		return 0, errors.New("invalid stored ref revision")
+	}
+	return revision, nil
+}
+
+// stageRef runs under the publication lock. A conflict or named branch
+// changes the Bucket snapshot even when main's own revision is unchanged.
+func (s *Store) stageRef(ctx context.Context, batch kvstore.Batch, ref nodeapi.ObservedHead) error {
+	revision, err := s.refRevision(ctx)
+	if err != nil {
+		return err
+	}
+	if revision == math.MaxUint64 {
+		return ErrConflict
+	}
+	if err := put(batch, refPrefix+ref.Name, ref); err != nil {
+		return err
+	}
+	return put(batch, refRevisionKey, revision+1)
+}
+
+// FetchRefs observes one consistent Bucket-wide snapshot. A matching nonzero
+// cursor needs only a point read, without enumerating refs or verifying commits.
+func (s *Store) FetchRefs(ctx context.Context, since uint64) (*nodeapi.RefSnapshot, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	revision, err := s.refRevision(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if since == revision {
+		return &nodeapi.RefSnapshot{Revision: revision, Unchanged: true}, nil
+	}
+	refs, err := s.Branches(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &nodeapi.RefSnapshot{Revision: revision, Branches: refs}, nil
 }
 
 func (s *Store) Branches(ctx context.Context) ([]nodeapi.ObservedHead, error) {

@@ -53,8 +53,8 @@ func TestBoundWorkspaceUsesBucketFormatWithoutKeyringFallback(t *testing.T) {
 					data = `{"buckets":[` + metadata + `]}`
 				case "/v1/buckets/docs":
 					data = metadata
-				case "/v1/buckets/docs/head":
-					data = `{"bucket_id":"docs","name":"main","kind":"main","state":"open","revision":0}`
+				case "/v1/buckets/docs/branches":
+					data = `{"revision":1,"branches":[{"bucket_id":"docs","name":"main","kind":"main","state":"open","revision":0}]}`
 				default:
 					t.Fatalf("unexpected request %s", req.URL)
 				}

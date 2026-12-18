@@ -91,15 +91,22 @@ func (s *Services) PlanStore(cfg *clientconfig.Config) (*clientbackup.PlanStore,
 	return clientbackup.OpenPlanStore(cfg.Backup.PlansPath)
 }
 
-// PinEmptyWorkspace records an empty branch checked at bind time. It
+// PinEmptyWorkspace fetches the complete ref set when opening a new workspace. It
 // cannot reset a known non-empty reference or replace unpublished work.
-func PinEmptyWorkspace(cfg *clientconfig.Config, remote *gatewayclient.Client) error {
+func PinEmptyWorkspace(ctx context.Context, cfg *clientconfig.Config, remote *gatewayclient.Client) error {
 	if cfg == nil || remote == nil {
 		return fmt.Errorf("workspace requires a configured Bucket")
 	}
 	refs, err := bucketsync.OpenRemoteBranch(cfg.Workspace.StatePath, remote, remote.SelectedBucket(), remote.SelectedBucketBranch())
 	if err != nil {
 		return err
+	}
+	current, err := refs.Observe(ctx)
+	if err != nil {
+		return err
+	}
+	if current.Remote != (bucketsync.Head{}) {
+		return fmt.Errorf("Bucket branch %q already has data; no plan was bound. First run `malt restore --bucket %s --branch %s <directory>` in a separate directory", current.Branch, current.BucketID, current.Branch)
 	}
 	return refs.AdvanceBase(bucketsync.Head{}, bucketsync.Head{})
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/dewebprotocol/malt-client/bucketsync"
 	"github.com/dewebprotocol/malt-client/internal/filelock"
+	"github.com/dewebprotocol/malt-client/nodeapi"
 	encryptedfs "github.com/dewebprotocol/malt-client/unixfs/encrypted"
 	model "github.com/dewebprotocol/malt-client/unixfs/model"
 	"github.com/dewebprotocol/malt-client/workspace"
@@ -22,16 +23,18 @@ import (
 // WorkspaceStatus distinguishes the installed or committed tree, the remote
 // tracking ref, and the local authority to install a given root.
 type WorkspaceStatus struct {
-	BucketID    string             `json:"bucket_id"`
-	Branch      string             `json:"branch"`
-	Base        bucketsync.Head    `json:"base"`
-	Remote      bucketsync.Head    `json:"remote"`
-	LocalRoot   string             `json:"local_root,omitempty"`
-	LocalCommit string             `json:"local_commit,omitempty"`
-	Accepted    string             `json:"accepted_root,omitempty"`
-	Pending     bool               `json:"pending"`
-	Conflicts   []string           `json:"conflict_branches,omitempty"`
-	Changes     []workspace.Change `json:"changes"`
+	BucketID        string               `json:"bucket_id"`
+	Branch          string               `json:"branch"`
+	Base            bucketsync.Head      `json:"base"`
+	Remote          bucketsync.Head      `json:"remote"`
+	Refs            *nodeapi.RefSnapshot `json:"refs,omitempty"`
+	RemoteConflicts []string             `json:"remote_conflict_branches,omitempty"`
+	LocalRoot       string               `json:"local_root,omitempty"`
+	LocalCommit     string               `json:"local_commit,omitempty"`
+	Accepted        string               `json:"accepted_root,omitempty"`
+	Pending         bool                 `json:"pending"`
+	Conflicts       []string             `json:"conflict_branches,omitempty"`
+	Changes         []workspace.Change   `json:"changes"`
 }
 
 func (s *PlanService) profile() string {
@@ -119,6 +122,7 @@ func (s *PlanService) WorkspaceStatus(ctx context.Context) (WorkspaceStatus, err
 	}
 	state.BucketID, state.Branch = s.plan.BucketID, s.plan.Branch
 	state.Base, state.Remote = refs.Base, refs.Remote
+	state.Refs, state.RemoteConflicts = refs.Refs, refs.RemoteConflicts()
 	last, err := s.lastBackup()
 	if err != nil {
 		return state, err
@@ -162,28 +166,35 @@ func (s *PlanService) WorkspaceStatus(ctx context.Context) (WorkspaceStatus, err
 	return state, nil
 }
 
-// Fetch only moves the tracking ref. Installation and acceptance are separate.
-func (s *PlanService) Fetch(ctx context.Context) (bucketsync.Head, error) {
+// FetchResult keeps the selected branch generation distinct from the
+// generation of the complete set of remote refs.
+type FetchResult struct {
+	bucketsync.Head
+	Refs *nodeapi.RefSnapshot `json:"refs,omitempty"`
+}
+
+// Fetch only moves tracking refs. Installation and acceptance are separate.
+func (s *PlanService) Fetch(ctx context.Context) (FetchResult, error) {
 	unlock, err := s.lockWorkspace()
 	if err != nil {
-		return bucketsync.Head{}, err
+		return FetchResult{}, err
 	}
 	defer unlock()
 	refs, err := s.sync.Observe(ctx)
 	if err != nil {
-		return bucketsync.Head{}, err
+		return FetchResult{}, err
 	}
 	head := refs.Remote
 	if head.Root != "" {
 		root, err := cid.Parse(head.Root)
 		if err != nil {
-			return bucketsync.Head{}, err
+			return FetchResult{}, err
 		}
 		if err = s.recordObservation(head, root); err != nil {
-			return bucketsync.Head{}, err
+			return FetchResult{}, err
 		}
 	}
-	return head, nil
+	return FetchResult{Head: head, Refs: refs.Refs}, nil
 }
 
 func (s *PlanService) recordObservation(head bucketsync.Head, root cid.Cid) error {

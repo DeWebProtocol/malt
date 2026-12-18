@@ -3,6 +3,7 @@ package gateway_test
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -93,6 +94,7 @@ func TestNodeAccess(t *testing.T) {
 	}{
 		{"GET", "/v1/buckets/bkt_docs/head", "", "", 401},
 		{"GET", "/v1/buckets/bkt_docs/head", "Bearer wrong", "", 401},
+		{"GET", "/v1/buckets/bkt_docs/branches?since=1", "", "", 401},
 		{"POST", "/v1/buckets/bkt_docs/cas", "", "content", 401},
 		{"GET", "/v1/buckets/foreign/head", "Bearer " + token, "", 404},
 		{"GET", "/v1/buckets/bkt_docs/head", "Bearer " + token, "", 200},
@@ -129,6 +131,44 @@ func TestNodeAccess(t *testing.T) {
 	head, err := client.ObserveHead(t.Context())
 	if err != nil || head.Revision != 0 {
 		t.Fatalf("head after rejected push = %v %v", head, err)
+	}
+}
+
+func TestConditionalBranchList(t *testing.T) {
+	store := memory.New()
+	defer store.Close()
+	client, h := fixture(t, store)
+	read := func(query string, status int) []byte {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/v1/buckets/bkt_docs/branches"+query, nil)
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != status || w.Header().Get("Cache-Control") != "private, no-store" {
+			t.Fatalf("GET branches%s = %d, %v", query, w.Code, w.Header())
+		}
+		return w.Body.Bytes()
+	}
+	for _, query := range []string{"?since", "?since=0", "?since=-1", "?since=1.0", "?since=%2B1", "?since=1&since=1", "?since=18446744073709551616", "?since=%zz"} {
+		read(query, http.StatusBadRequest)
+	}
+	var initial nodeapi.RefSnapshot
+	if err := json.Unmarshal(read("", 200), &initial); err != nil || initial.Revision != 1 || len(initial.Branches) != 1 || initial.Unchanged {
+		t.Fatalf("initial snapshot = %+v, %v", initial, err)
+	}
+	var hit map[string]any
+	if err := json.Unmarshal(read("?since=1", 200), &hit); err != nil || len(hit) != 2 || hit["revision"] != float64(1) || hit["unchanged"] != true {
+		t.Fatalf("unchanged response = %+v, %v", hit, err)
+	}
+	if _, err := client.CreateBucketBranch(t.Context(), "feature", ""); err != nil {
+		t.Fatal(err)
+	}
+	var changed nodeapi.RefSnapshot
+	if err := json.Unmarshal(read("?since=1", 200), &changed); err != nil || changed.Revision != 2 || len(changed.Branches) != 2 || changed.Unchanged {
+		t.Fatalf("changed snapshot = %+v, %v", changed, err)
+	}
+	if err := changed.Validate("bkt_docs", 1); err != nil {
+		t.Fatal(err)
 	}
 }
 

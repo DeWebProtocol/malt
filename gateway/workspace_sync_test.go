@@ -228,7 +228,7 @@ func TestWorkspaceRejectedFetchCannotRebaseUnseenEdits(t *testing.T) {
 			_, err = d.roots.AcceptObserved(d.alias(), cid.MustParse(head.Root), "unixfs", "", "test")
 			requireOK(t, err)
 			merged, err := d.svc.SyncWithOptions(ctx, "combine", backup.SyncOptions{Watch: true})
-			if !errors.Is(err, backup.ErrUnacceptedRoot) || merged == nil || merged.Base != head || merged.Push.Result.Status != "fast_forward" {
+			if !errors.Is(err, backup.ErrUnacceptedRoot) || merged == nil || merged.Base != head.Head || merged.Push.Result.Status != "fast_forward" {
 				t.Fatalf("independent files did not merge: %v, %+v", err, merged)
 			}
 			expectFile(t, d.plan.Bindings[0].Source, "value.txt", "second")
@@ -344,7 +344,7 @@ func TestWorkspaceResolutionResumesAfterFailedStaging(t *testing.T) {
 	d.open(t)
 	r, err := d.svc.Backup(ctx, "retry resolution")
 	requireOK(t, err)
-	if r.Base != accepted || r.Push.Result.Status != "fast_forward" {
+	if r.Base != accepted.Head || r.Push.Result.Status != "fast_forward" {
 		t.Fatalf("resumed with wrong parent: %+v", r)
 	}
 	expectFile(t, d.plan.Bindings[0].Source, "value.txt", "mine")

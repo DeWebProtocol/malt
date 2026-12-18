@@ -335,12 +335,13 @@ func (e *ManualMergeError) Error() string {
 func (e *ManualMergeError) Unwrap() error { return ErrBackupConflict }
 
 type ConflictStatus struct {
-	PlanID   string             `json:"plan_id"`
-	PlanName string             `json:"plan_name"`
-	BucketID string             `json:"bucket_id"`
-	Branch   string             `json:"branch"`
-	Stashes  []bucketsync.Stash `json:"stashes,omitempty"`
-	Checkout *ConflictCheckout  `json:"checkout,omitempty"`
+	RemoteConflicts []string           `json:"remote_conflict_branches,omitempty"`
+	PlanID          string             `json:"plan_id"`
+	PlanName        string             `json:"plan_name"`
+	BucketID        string             `json:"bucket_id"`
+	Branch          string             `json:"branch"`
+	Stashes         []bucketsync.Stash `json:"stashes,omitempty"`
+	Checkout        *ConflictCheckout  `json:"checkout,omitempty"`
 }
 
 func (s *PlanService) ConflictStatus() (ConflictStatus, error) {
@@ -349,7 +350,8 @@ func (s *PlanService) ConflictStatus() (ConflictStatus, error) {
 		return ConflictStatus{}, err
 	}
 	status := ConflictStatus{
-		PlanID: s.plan.ID, PlanName: s.plan.Name, BucketID: s.plan.BucketID, Branch: s.plan.Branch,
+		RemoteConflicts: workspace.RemoteConflicts(),
+		PlanID:          s.plan.ID, PlanName: s.plan.Name, BucketID: s.plan.BucketID, Branch: s.plan.Branch,
 	}
 	for _, stash := range workspace.Stashes {
 		if stash.Status == "branched" {

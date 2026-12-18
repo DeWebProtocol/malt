@@ -49,7 +49,7 @@ func (s *Store) CreateBranch(ctx context.Context, name, fromCommit string) (node
 	}
 	batch := s.kv.Batch()
 	defer batch.Cancel()
-	if err := put(batch, key, ref); err != nil {
+	if err := s.stageRef(ctx, batch, ref); err != nil {
 		return nodeapi.ObservedHead{}, err
 	}
 	if err := batch.Commit(ctx); err != nil {
@@ -170,7 +170,7 @@ func (s *Store) Push(ctx context.Context, request nodeapi.ApplyRequest) (nodeapi
 	if err := put(batch, commitPrefix+commit.ID, commit); err != nil {
 		return zero, err
 	}
-	if err := put(batch, refPrefix+ref.Name, ref); err != nil {
+	if err := s.stageRef(ctx, batch, ref); err != nil {
 		return zero, err
 	}
 	if err := put(batch, pushKey, result); err != nil {
@@ -198,6 +198,12 @@ func (s *Store) Branch(selector string) (nodeapi.DatasetBranch, error) {
 }
 
 func (b *branch) DatasetBinding() nodeapi.DatasetBinding { return b.binding }
+
+func (b *branch) RefScope() string { return "node-" + b.store.id.MergeKey }
+
+func (b *branch) FetchRefs(ctx context.Context, since uint64) (*nodeapi.RefSnapshot, error) {
+	return b.store.FetchRefs(ctx, since)
+}
 
 func (b *branch) ObserveHead(ctx context.Context) (*nodeapi.ObservedHead, error) {
 	head, err := b.store.Head(ctx, b.binding.Branch)

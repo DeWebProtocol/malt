@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/dewebprotocol/malt-client/node"
@@ -52,8 +54,22 @@ func NewHandler(n *node.Node, token string) (http.Handler, error) {
 		respond(w, 200, commit, err)
 	})
 	mux.HandleFunc("GET "+base+"/branches", func(w http.ResponseWriter, r *http.Request) {
-		refs, err := n.History.Branches(r.Context())
-		respond(w, 200, map[string]any{"branches": refs}, err)
+		w.Header().Set("Cache-Control", "private, no-store")
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			reject(w, http.StatusBadRequest)
+			return
+		}
+		var since uint64
+		if values, ok := query["since"]; ok {
+			since, err = strconv.ParseUint(query.Get("since"), 10, 64)
+			if len(values) != 1 || err != nil || since == 0 {
+				reject(w, http.StatusBadRequest)
+				return
+			}
+		}
+		snapshot, err := n.History.FetchRefs(r.Context(), since)
+		respond(w, http.StatusOK, snapshot, err)
 	})
 	mux.HandleFunc("POST "+base+"/branches", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
