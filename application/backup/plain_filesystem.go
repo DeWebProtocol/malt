@@ -159,7 +159,7 @@ func (s *plainPlanSnapshot) PrepareBinding(ctx context.Context, r encryptedfs.Bi
 		return out, fmt.Errorf("plain snapshot requires the exact selected workspace")
 	}
 	tree := unixfs.NewStagedDirectory()
-	fingerprint, err := visitPinnedSource(ctx, r.Root, filepath.Base(r.Source), func(relative string, info os.FileInfo, body io.Reader) error {
+	fingerprint, err := visitSelection(ctx, r.Root, filepath.Base(r.Source), r.Include, func(relative string, info os.FileInfo, body io.Reader) error {
 		path := filepath.ToSlash(relative)
 		if _, err := unixfs.ParseCanonicalStagedPath(path); err != nil {
 			return err

@@ -21,14 +21,15 @@ import (
 )
 
 type PlanState struct {
-	Name          string    `json:"name"`
-	LastCheckedAt time.Time `json:"last_checked_at,omitempty"`
-	LastAttemptAt time.Time `json:"last_attempt_at,omitempty"`
-	LastSuccessAt time.Time `json:"last_success_at,omitempty"`
-	LastError     string    `json:"last_error,omitempty"`
-	FailureCount  int       `json:"failure_count,omitempty"`
-	AttemptActive bool      `json:"attempt_active,omitempty"`
-	LastResult    *Result   `json:"last_result,omitempty"`
+	IgnoreRules   map[string]string `json:"ignore_rules,omitempty"`
+	Name          string            `json:"name"`
+	LastCheckedAt time.Time         `json:"last_checked_at,omitempty"`
+	LastAttemptAt time.Time         `json:"last_attempt_at,omitempty"`
+	LastSuccessAt time.Time         `json:"last_success_at,omitempty"`
+	LastError     string            `json:"last_error,omitempty"`
+	FailureCount  int               `json:"failure_count,omitempty"`
+	AttemptActive bool              `json:"attempt_active,omitempty"`
+	LastResult    *Result           `json:"last_result,omitempty"`
 }
 
 type historyFile struct {
@@ -68,16 +69,17 @@ type BindingConflict struct {
 // prepared for a user's merge tool. It never lives inside a bound directory
 // and therefore cannot be included in a subsequent encrypted snapshot.
 type ConflictCheckout struct {
-	RemoteHead bucketsync.Head   `json:"remote_head"`
-	PlanID     string            `json:"plan_id"`
-	StashID    string            `json:"stash_id"`
-	Branch     string            `json:"branch"`
-	BaseRoot   string            `json:"base_root,omitempty"`
-	LocalRoot  string            `json:"local_root"`
-	RemoteRoot string            `json:"remote_root"`
-	Path       string            `json:"path"`
-	Bindings   []BindingConflict `json:"bindings"`
-	CreatedAt  time.Time         `json:"created_at"`
+	ParentIndexID string            `json:"parent_index_id,omitempty"`
+	RemoteHead    bucketsync.Head   `json:"remote_head"`
+	PlanID        string            `json:"plan_id"`
+	StashID       string            `json:"stash_id"`
+	Branch        string            `json:"branch"`
+	BaseRoot      string            `json:"base_root,omitempty"`
+	LocalRoot     string            `json:"local_root"`
+	RemoteRoot    string            `json:"remote_root"`
+	Path          string            `json:"path"`
+	Bindings      []BindingConflict `json:"bindings"`
+	CreatedAt     time.Time         `json:"created_at"`
 }
 
 type History struct {

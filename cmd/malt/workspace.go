@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -15,11 +16,12 @@ func newWorkspaceCommand() *cobra.Command {
 	group := &cobra.Command{
 		Use: "workspace", Short: "Inspect and publish a bound local working tree",
 	}
+	group.AddCommand(newWorkspaceIgnoreCommand())
 	for _, action := range []struct{ name, help string }{
 		{"status", "Show local changes and the last observed remote revision"},
 		{"fetch", "Observe the remote head without changing local files or their base"},
 		{"commit", "Record a signed local snapshot without publishing it"},
-		{"push", "Publish the pending local commit without rescanning the working tree"},
+		{"push", "Recheck ignore rules and publish the frozen local commit"},
 	} {
 		sub := &cobra.Command{
 			Use: action.name + " <plan>", Short: action.help,
@@ -59,6 +61,26 @@ func runWorkspace(cmd *cobra.Command, args []string) (resultErr error) {
 	ctx := cmd.Context()
 	var result any
 	switch cmd.Name() {
+	case "preview":
+		result, err = service.IgnorePreview(ctx)
+	case "list":
+		result, err = service.IgnoreList(ctx)
+	case "check":
+		binding, _ := cmd.Flags().GetString("binding")
+		result, err = service.IgnoreCheck(ctx, binding, args[1])
+	case "untrack":
+		yes, _ := cmd.Flags().GetBool("yes")
+		if !yes {
+			return fmt.Errorf("pass --yes to stage removal from the shared version, keeping the local copy. Scheduled sync may publish the commit")
+		}
+		binding, _ := cmd.Flags().GetString("binding")
+		result, err = service.IgnoreUntrack(ctx, binding, args[1])
+	case "add":
+		err = service.IgnoreAdd(ctx, args[1])
+		result = map[string]string{"plan": plan.Name, "added": args[1]}
+	case "approve":
+		err = service.IgnoreApprove(ctx, args[1])
+		result = map[string]string{"plan": plan.Name, "approved": args[1]}
 	case "status":
 		result, err = service.WorkspaceStatus(ctx)
 	case "fetch":
@@ -74,6 +96,11 @@ func runWorkspace(cmd *cobra.Command, args []string) (resultErr error) {
 	if err != nil {
 		return daemonCommandError(err)
 	}
-	printJSON(result)
-	return nil
+	return writeWorkspaceJSON(cmd, result)
+}
+
+func writeWorkspaceJSON(cmd *cobra.Command, result any) error {
+	out := json.NewEncoder(cmd.OutOrStdout())
+	out.SetIndent("", "  ")
+	return out.Encode(result)
 }

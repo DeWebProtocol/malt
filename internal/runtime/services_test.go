@@ -58,6 +58,7 @@ func TestServicesOwnConfigurationAndPlanCompositionPaths(t *testing.T) {
 		cfg.Backup.PlansPath,
 		cfg.Backup.HistoryDir,
 		cfg.Workspace.StatePath,
+		cfg.Workspace.Ignore.GlobalFile,
 		cfg.Daemon.StatePath,
 		cfg.Daemon.SocketPath,
 		cfg.Daemon.SocketPath + ".pid",

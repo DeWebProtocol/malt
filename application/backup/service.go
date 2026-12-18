@@ -36,6 +36,7 @@ type Sync interface {
 }
 
 type Result struct {
+	ForceSnapshot       bool              `json:"force_snapshot,omitempty"`
 	IndexID             string            `json:"index_id,omitempty"`
 	LocalCommit         string            `json:"local_commit,omitempty"`
 	Pending             bool              `json:"pending,omitempty"`

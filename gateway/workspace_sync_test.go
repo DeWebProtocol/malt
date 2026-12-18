@@ -19,6 +19,7 @@ import (
 	"github.com/dewebprotocol/malt-client/transport"
 	"github.com/dewebprotocol/malt-client/trust"
 	"github.com/dewebprotocol/malt-client/unixfs"
+	"github.com/dewebprotocol/malt-client/workspace"
 	cid "github.com/ipfs/go-cid"
 )
 
@@ -44,12 +45,13 @@ func (l *testLink) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type device struct {
-	plan  backup.Plan
-	dir   string
-	key   ed25519.PrivateKey
-	link  *testLink
-	svc   *backup.PlanService
-	roots *application.Roots
+	ignore *workspace.IgnoreConfig
+	plan   backup.Plan
+	dir    string
+	key    ed25519.PrivateKey
+	link   *testLink
+	svc    *backup.PlanService
+	roots  *application.Roots
 }
 
 func requireOK(t *testing.T, err error) {
@@ -89,7 +91,7 @@ func (d *device) open(t *testing.T) {
 	requireOK(t, err)
 	h, err := backup.NewHistory(filepath.Join(d.dir, "history.json"))
 	requireOK(t, err)
-	d.svc, err = backup.NewPlanService(backup.PlanServiceOptions{Plan: p, Keys: keys, Sync: ws, Roots: d.roots, LockPath: filepath.Join(d.dir, "plan.lock"), History: h, Filesystem: fs})
+	d.svc, err = backup.NewPlanService(backup.PlanServiceOptions{Ignore: d.ignore, Plan: p, Keys: keys, Sync: ws, Roots: d.roots, LockPath: filepath.Join(d.dir, "plan.lock"), History: h, Filesystem: fs})
 	requireOK(t, err)
 	t.Cleanup(func(s *backup.PlanService) func() { return func() { requireOK(t, s.Close()) } }(d.svc))
 }
@@ -237,9 +239,13 @@ func TestWorkspaceRejectedFetchCannotRebaseUnseenEdits(t *testing.T) {
 
 func conflictingDevices(t *testing.T, extraRemote bool) (*device, *device, string) {
 	t.Helper()
-	ctx := t.Context()
 	d := initialDevice(t, "flat-v1", "")
-	peer := d.clone(t)
+	return conflictCheckout(t, d, d.clone(t), extraRemote)
+}
+
+func conflictCheckout(t *testing.T, d, peer *device, extraRemote bool) (*device, *device, string) {
+	t.Helper()
+	ctx := t.Context()
 	d.write(t, "value.txt", "mine")
 	if _, err := d.svc.ResolveConflict(ctx, backup.ConflictKeepRemote, ""); err == nil {
 		t.Fatal("accepted a resolution without a conflict")

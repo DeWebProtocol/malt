@@ -42,7 +42,11 @@ func (s *PlanService) backup(ctx context.Context, message string, mode backupMod
 	return s.backupLocked(ctx, message, mode)
 }
 
-func (s *PlanService) backupLocked(ctx context.Context, message string, mode backupMode) (backupResult *Result, resultErr error) {
+func (s *PlanService) backupLocked(ctx context.Context, message string, mode backupMode) (*Result, error) {
+	return s.prepareLocked(ctx, message, mode, nil)
+}
+
+func (s *PlanService) prepareLocked(ctx context.Context, message string, mode backupMode, untrack *untrackPath) (backupResult *Result, resultErr error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -64,10 +68,6 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 			return s.retryPending(ctx, *pending)
 		}
 	}
-	before, index, err := s.scan(ctx)
-	if err != nil {
-		return nil, err
-	}
 	last, err := s.lastBackup()
 	if err != nil {
 		return nil, err
@@ -80,6 +80,41 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 	if err != nil {
 		return nil, fmt.Errorf("read workspace index: %w", err)
 	}
+	baseline := previous
+	if untrack != nil {
+		baseline, err = untrack.excluding(previous)
+		if err != nil {
+			return nil, err
+		}
+	}
+	projection, err := s.inspect(ctx, baseline)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.authorizeProjection(&projection, nil, ""); err != nil {
+		return nil, err
+	}
+	if untrack != nil {
+		if err := s.checkUntrack(*untrack, projection); err != nil {
+			return nil, err
+		}
+	}
+	before, index, err := s.scan(ctx, projection)
+	if err != nil {
+		return nil, err
+	}
+	if untrack != nil && len(baseline.Diff(index, s.plan.Plain())) > 0 {
+		return nil, fmt.Errorf("commit other workspace changes before stopping tracking")
+	}
+	roots := map[string]string{}
+	var pruned []string
+	for _, b := range s.plan.Bindings {
+		roots[b.ID] = b.Source
+		if v := projection.views[b.ID]; v != nil {
+			pruned = append(pruned, v.pruned...)
+		}
+	}
+	idx.SetPruned(ctx, s.plan.ID, pruned)
 	if last.IndexID != "" {
 		if err := idx.RetainCurrent(s.indexDir(), last.IndexID); err != nil {
 			return nil, fmt.Errorf("prune workspace indexes: %w", err)
@@ -96,6 +131,10 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 		}
 	}
 	manifestChanged := manifestFingerprint != last.ManifestFingerprint
+	if last.ForceSnapshot {
+		changed = s.plan.Bindings
+		manifestChanged = true
+	}
 	if len(changed) == 0 && !manifestChanged {
 		workspace, err := s.sync.Status()
 		if err != nil {
@@ -137,6 +176,9 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 		return result, nil
 	}
 
+	if err := idx.WaitStable(ctx, s.watch, roots, baseline, index); err != nil {
+		return nil, err
+	}
 	workspace, err := s.sync.Status()
 	if err != nil {
 		return nil, err
@@ -273,7 +315,8 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 			return nil, fmt.Errorf("pin binding %s: %w", binding.Name, err)
 		}
 		defer sourceRoot.Close()
-		pinnedBefore, err := fingerprintPinnedSource(ctx, sourceRoot, displayName)
+		include := projection.views[binding.ID].filter()
+		pinnedBefore, err := visitSelection(ctx, sourceRoot, displayName, include, nil)
 		if err != nil {
 			return nil, fmt.Errorf("fingerprint pinned binding %s: %w", binding.Name, err)
 		}
@@ -281,6 +324,7 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 			return nil, fmt.Errorf("binding %s changed before its MALT snapshot was pinned; retry", binding.Name)
 		}
 		prepared, err := snapshot.PrepareBinding(ctx, encryptedfs.BindingSource{
+			Include:   include,
 			DatasetID: s.plan.BucketID, DatasetName: s.plan.Name, Branch: s.plan.Branch,
 			BindingID: binding.ID, BindingName: binding.Name, PathName: binding.PathName,
 			Source: binding.Source, Root: sourceRoot,
@@ -295,7 +339,7 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 			}
 			return nil, fmt.Errorf("binding %s changed during staging; retry", binding.Name)
 		}
-		after, err := fingerprintPinnedSource(ctx, sourceRoot, displayName)
+		after, err := visitSelection(ctx, sourceRoot, displayName, include, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -341,6 +385,9 @@ func (s *PlanService) backupLocked(ctx context.Context, message string, mode bac
 	encryptedBytes += built.EncryptedBytes
 	if !candidate.Defined() {
 		return nil, fmt.Errorf("backup plan produced no candidate root")
+	}
+	if err := s.recheckSelection(ctx, baseline, projection); err != nil {
+		return nil, err
 	}
 	indexID, err := index.Save(s.indexDir())
 	if err != nil {
@@ -508,6 +555,9 @@ func (s *PlanService) publishCommit(ctx context.Context, pending PendingBackup, 
 	if localOnly {
 		return &result, nil
 	}
+	if err := s.requireCurrentRules(ctx, &pending); err != nil {
+		return &result, err
+	}
 	if pending.Frozen {
 		publisher, ok := s.filesystem.(frozenPublisher)
 		if !ok {
@@ -547,7 +597,7 @@ func (s *PlanService) bindingFingerprints(ctx context.Context) (map[string]strin
 		if err := ValidateSource(binding.Source, s.protected); err != nil {
 			return nil, fmt.Errorf("binding %s: %w", binding.Name, err)
 		}
-		fingerprint, err := FingerprintSource(ctx, binding.Source)
+		fingerprint, err := s.liveFingerprint(ctx, binding.Source)
 		if err != nil {
 			return nil, fmt.Errorf("fingerprint binding %s: %w", binding.Name, err)
 		}
