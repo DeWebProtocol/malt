@@ -33,6 +33,7 @@ type WorkspaceStatus struct {
 	LocalCommit     string               `json:"local_commit,omitempty"`
 	Accepted        string               `json:"accepted_root,omitempty"`
 	Pending         bool                 `json:"pending"`
+	CheckoutPending bool                 `json:"checkout_pending,omitempty"`
 	Conflicts       []string             `json:"conflict_branches,omitempty"`
 	Changes         []workspace.Change   `json:"changes"`
 }
@@ -134,8 +135,15 @@ func (s *PlanService) WorkspaceStatus(ctx context.Context) (WorkspaceStatus, err
 	if pending != nil {
 		last = &pending.Result
 		state.Pending = pending.Result.Push.Result.Status != "branched"
+	} else if last.CheckoutPending {
+		// Status must compare against the installed tree even if the last
+		// sync stopped before recording its new base in plan history.
+		if err := s.resumeInstalledCheckout(last); err != nil {
+			return state, err
+		}
 	}
 	state.LocalRoot, state.LocalCommit = last.LocalRoot, last.LocalCommit
+	state.CheckoutPending = last.CheckoutPending
 	if state.LocalRoot == state.Base.Root {
 		state.LocalCommit = state.Base.CommitID
 	}
@@ -185,16 +193,21 @@ func (s *PlanService) Fetch(ctx context.Context) (FetchResult, error) {
 		return FetchResult{}, err
 	}
 	head := refs.Remote
-	if head.Root != "" {
-		root, err := cid.Parse(head.Root)
-		if err != nil {
-			return FetchResult{}, err
-		}
-		if err = s.recordObservation(head, root); err != nil {
-			return FetchResult{}, err
-		}
+	if err := s.recordTrackingHead(head); err != nil {
+		return FetchResult{}, err
 	}
 	return FetchResult{Head: head, Refs: refs.Refs}, nil
+}
+
+func (s *PlanService) recordTrackingHead(head bucketsync.Head) error {
+	if head.Root == "" {
+		return nil
+	}
+	root, err := cid.Parse(head.Root)
+	if err != nil {
+		return err
+	}
+	return s.recordObservation(head, root)
 }
 
 func (s *PlanService) recordObservation(head bucketsync.Head, root cid.Cid) error {
@@ -222,7 +235,13 @@ func (s *PlanService) Push(ctx context.Context) (*Result, error) {
 	if pending == nil {
 		return nil, fmt.Errorf("no local commit to push")
 	}
-	return s.retryPending(ctx, *pending)
+	result, err := s.retryPending(ctx, *pending)
+	if result != nil && result.Push.Observed != nil {
+		if observeErr := s.recordTrackingHead(result.Push.Observed.Remote); observeErr != nil {
+			result.Push.FetchError = observeErr.Error()
+		}
+	}
+	return result, err
 }
 
 // Event silence is a hint to skip a no-op poll, never permission to mutate
@@ -237,7 +256,7 @@ func (s *PlanService) pollUnchanged(ctx context.Context) (*Result, error) {
 		return nil, err
 	}
 	last, err := s.lastBackup()
-	if err != nil || last.LocalRoot == "" || last.IndexID == "" || last.ForceSnapshot {
+	if err != nil || last.LocalRoot == "" || last.IndexID == "" || last.ForceSnapshot || last.CheckoutPending {
 		return nil, err
 	}
 	if fp, err := s.manifestFingerprint(); err != nil || fp != last.ManifestFingerprint {

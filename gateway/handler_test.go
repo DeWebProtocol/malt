@@ -93,6 +93,7 @@ func TestNodeAccess(t *testing.T) {
 		status                   int
 	}{
 		{"GET", "/v1/buckets/bkt_docs/head", "", "", 401},
+		{"GET", "/v1/buckets/bkt_docs/head/events", "", "", 401},
 		{"GET", "/v1/buckets/bkt_docs/head", "Bearer wrong", "", 401},
 		{"GET", "/v1/buckets/bkt_docs/branches?since=1", "", "", 401},
 		{"POST", "/v1/buckets/bkt_docs/cas", "", "content", 401},
@@ -153,7 +154,7 @@ func TestConditionalBranchList(t *testing.T) {
 		read(query, http.StatusBadRequest)
 	}
 	var initial nodeapi.RefSnapshot
-	if err := json.Unmarshal(read("", 200), &initial); err != nil || initial.Revision != 1 || len(initial.Branches) != 1 || initial.Unchanged {
+	if err := json.Unmarshal(read("", 200), &initial); err != nil || initial.DefaultBranch != "main" || initial.Revision != 1 || len(initial.Branches) != 1 || initial.Unchanged {
 		t.Fatalf("initial snapshot = %+v, %v", initial, err)
 	}
 	var hit map[string]any
@@ -229,6 +230,16 @@ func TestReopenBucket(t *testing.T) {
 	push, err := c.ApplyCandidate(t.Context(), nodeapi.ApplyRequest{OperationID: "persist", CandidateRoot: root.String()})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if push.BucketHead == nil || push.BucketHead.Revision != 2 || !push.BucketHead.Covers(*push) {
+		t.Fatalf("missing push snapshot: %+v", push)
+	}
+	if _, err := c.CreateBucketBranch(t.Context(), "topic", push.Commit.ID); err != nil {
+		t.Fatal(err)
+	}
+	replay, err := c.ApplyCandidate(t.Context(), nodeapi.ApplyRequest{OperationID: "persist", CandidateRoot: root.String()})
+	if err != nil || replay.Head != push.Head || replay.Commit.ID != push.Commit.ID || replay.BucketHead == nil || replay.BucketHead.Revision != 3 || len(replay.BucketHead.Branches) != 2 {
+		t.Fatalf("replay lost the receipt or returned stale refs: %+v, %v", replay, err)
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

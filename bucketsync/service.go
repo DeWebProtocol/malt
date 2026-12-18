@@ -77,6 +77,9 @@ type Workspace struct {
 }
 
 type PushOutcome struct {
+	// Observed is set only after reconciling the current push with a full
+	// ref view. A saved result must never stand in for a fresh observation.
+	Observed   *Workspace          `json:"-"`
 	Result     nodeapi.ApplyResult `json:"result"`
 	Workspace  Workspace           `json:"workspace"`
 	FetchError string              `json:"fetch_error,omitempty"`
@@ -140,7 +143,7 @@ func (s *Service) Observe(ctx context.Context) (Workspace, error) {
 
 func (s *Service) pull(ctx context.Context, advance bool) (Workspace, error) {
 	if reader, ok := s.remote.(nodeapi.RefReader); ok {
-		return s.fetchRefs(ctx, reader, advance)
+		return s.fetchRefs(ctx, reader, advance, nil)
 	}
 	head, err := s.remote.ObserveHead(ctx)
 	if err != nil {
@@ -332,7 +335,8 @@ func sameFrozenStash(existing, restored Stash) bool {
 
 // Push submits a previously staged candidate. It never infers a base from the
 // workspace at push time. A failed publication leaves the stash pending for
-// a retry with the same push ID. Refreshing refs is a separate read.
+// a retry with the same push ID. The server compares the frozen base at
+// publication time, so a preflight read would add latency without a fence.
 func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid.Cid, message string) (PushOutcome, error) {
 	if !candidateRoot.Defined() {
 		return PushOutcome{}, fmt.Errorf("candidate root is undefined")
@@ -384,11 +388,6 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 		return PushOutcome{}, err
 	}
 
-	// The candidate and original base are already durable. Fetching cannot
-	// erase its base even when another runtime has advanced main.
-	if _, err := s.Pull(ctx); err != nil {
-		return PushOutcome{}, err
-	}
 	request := nodeapi.ApplyRequest{
 		OperationID: stash.PushID, Branch: s.branch, BaseCommit: stash.Base.CommitID, BaseRoot: stash.Base.Root,
 		CandidateRoot: stash.CandidateRoot, BaseRevision: stash.Base.Revision,
@@ -443,6 +442,10 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 	if err := nodeapi.ValidateApplyResult(s.bucketID, request, *result); err != nil {
 		return PushOutcome{}, err
 	}
+	reader, canFetch := s.remote.(nodeapi.RefReader)
+	snapshot := result.BucketHead
+	usable := canFetch && reader.RefScope() != "" && snapshot.Validate(s.bucketID, 0) == nil && snapshot.Covers(*result)
+	var observed bool
 	var workspace Workspace
 	if err := s.withState(true, func() error {
 		current := s.workspace()
@@ -478,6 +481,13 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 				return fmt.Errorf("merge pushed Bucket base: %w", err)
 			}
 		}
+		if usable {
+			// A later observation can win the race against this response.
+			// Only reuse a view that also includes this exact publication.
+			if next, err := s.mergeRefs(current, reader.RefScope(), snapshot); err == nil && next.Refs.Covers(*result) {
+				current, observed = next, true
+			}
+		}
 		current.UpdatedAt = time.Now().UTC()
 		s.state.Workspaces[s.stateKey] = current
 		workspace = cloneWorkspace(current)
@@ -486,14 +496,18 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 		return PushOutcome{}, err
 	}
 	outcome := PushOutcome{Result: *result, Workspace: workspace}
-	if reader, ok := s.remote.(nodeapi.RefReader); ok {
+	outcome.Result.BucketHead = nil // keep one copy in Workspace.Refs
+	if observed {
+		outcome.Observed = &workspace
+	} else if canFetch {
 		// Persist the verified receipt before attempting a fallible network read.
 		// A read failure cannot turn an acknowledged push into another write.
-		next, err := s.fetchRefs(ctx, reader, false)
+		next, err := s.fetchRefs(ctx, reader, false, result)
 		if err != nil {
 			outcome.FetchError = err.Error()
 		} else {
 			outcome.Workspace = next
+			outcome.Observed = &next
 		}
 	}
 	return outcome, nil

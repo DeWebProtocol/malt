@@ -55,6 +55,7 @@ func (s *Store) CreateBranch(ctx context.Context, name, fromCommit string) (node
 	if err := batch.Commit(ctx); err != nil {
 		return nodeapi.ObservedHead{}, err
 	}
+	s.notifyChange()
 	return ref, s.install(ctx, ref)
 }
 
@@ -179,6 +180,7 @@ func (s *Store) Push(ctx context.Context, request nodeapi.ApplyRequest) (nodeapi
 	if err := batch.Commit(ctx); err != nil {
 		return zero, err
 	}
+	s.notifyChange()
 	return result, s.install(ctx, ref)
 }
 
@@ -222,5 +224,6 @@ func (b *branch) ApplyCandidate(ctx context.Context, request nodeapi.ApplyReques
 	if err != nil {
 		return nil, err
 	}
+	result.BucketHead, _ = b.store.FetchRefs(ctx, 0)
 	return &result, nil
 }

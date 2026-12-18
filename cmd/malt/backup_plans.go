@@ -530,23 +530,30 @@ func normalizeCLIPlanBranch(value string) (string, error) {
 }
 
 type scheduledAttempt struct {
-	revision time.Time
-	next     time.Time
-	failed   bool
-	watch    *workspace.Watch
+	revision      time.Time
+	next          time.Time
+	failed        bool
+	watch         *workspace.Watch
+	refs          *localruntime.PlanRefWatch
+	remoteChanged bool
 }
 
-// Local events may shorten a successful polling interval. They must never
+func (a *scheduledAttempt) close() {
+	a.refs.Close()
+	a.watch.Close()
+}
+
+// Local or remote events may shorten a successful polling interval. They must never
 // defeat the scheduler's persisted retry backoff or its in-memory error delay.
 func (a *scheduledAttempt) due(now time.Time) bool {
-	return !now.Before(a.next) || (!a.failed && a.watch.Changed())
+	return !now.Before(a.next) || (!a.failed && (a.remoteChanged || a.watch.Changed()))
 }
 
 func runConfiguredPlanScheduler(ctx context.Context, runner clientbackup.PlanRunner) {
 	nextAttempt := map[string]*scheduledAttempt{}
 	defer func() {
 		for _, attempt := range nextAttempt {
-			attempt.watch.Close()
+			attempt.close()
 		}
 	}()
 	ticker := time.NewTicker(clientbackup.ScheduleTick)
@@ -585,7 +592,7 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 	}
 	for id, attempt := range nextAttempt {
 		if revision, ok := enabled[id]; !ok || !revision.Equal(attempt.revision) {
-			attempt.watch.Close()
+			attempt.close()
 			delete(nextAttempt, id)
 		}
 	}
@@ -609,6 +616,15 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 			}
 			nextAttempt[plan.ID] = attempt
 		}
+		if plan.Watch {
+			if !attempt.refs.Matches(cfg) {
+				attempt.refs.Close()
+				attempt.refs = localruntime.WatchPlanRefs(ctx, cfg, plan)
+			}
+			if !attempt.failed && attempt.refs.Take() {
+				attempt.remoteChanged = true
+			}
+		}
 		now := time.Now().UTC()
 		if !attempt.due(now) {
 			continue
@@ -631,6 +647,7 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 		if !attempt.due(now) {
 			continue
 		}
+		attempt.remoteChanged = false
 		runCtx, finish := attempt.watch.Begin(ctx, now)
 		next, err := clientbackup.RunScheduledPlan(runCtx, runner, history, plan, state)
 		finish(err == nil)

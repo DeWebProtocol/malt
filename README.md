@@ -314,6 +314,10 @@ work. A confirmed publication can still require local Root acceptance.
 
 Backup publishes local updates only. Sync also observes the remote Head
 and checks out an accepted version. Unchanged files stay in place.
+Watch listens for changes across the Bucket and keeps periodic checks
+as a fallback. Push normally includes the latest branch snapshot. After
+a server merge, check `malt workspace status` for `checkout_pending` and
+follow the [checkout guidance](docs/sync-watch.md#branches-and-conflicts).
 Staging waits for changed files to settle. A local Office owner file
 can delay a checkout that would displace the open document.
 Checkout of an existing tree requires a volume with hard links. Changed

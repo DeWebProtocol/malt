@@ -106,6 +106,9 @@ func TestFetchRefsIncludesConflictsWithoutMovingMain(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader := remote.(nodeapi.RefReader)
+	if snapshot, err := s.PushRefs(ctx, 1); err == nil || snapshot != nil {
+		t.Fatal("did not enforce the snapshot budget")
+	}
 	start, err := reader.FetchRefs(ctx, 0)
 	if err != nil || start.Revision != 1 || len(start.Branches) != 1 || start.Branches[0].Name != "main" {
 		t.Fatalf("initial snapshot = %+v, %v", start, err)

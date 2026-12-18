@@ -58,10 +58,11 @@ type identity struct {
 // Store serializes publication for one locally owned KV namespace. Its owner
 // must open only one Store per namespace and owns the KV and Roots lifetime.
 type Store struct {
-	mu    sync.RWMutex
-	kv    kvstore.KVStore
-	roots Roots
-	id    identity
+	changed chan struct{}
+	mu      sync.RWMutex
+	kv      kvstore.KVStore
+	roots   Roots
+	id      identity
 }
 
 var identifier = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$`)
@@ -74,7 +75,7 @@ func Open(ctx context.Context, kv kvstore.KVStore, roots Roots, bucketID, owner,
 		(encryption != "" && (encryption != "e2ee" || layout != "flat-v1")) {
 		return nil, ErrInvalid
 	}
-	s := &Store{kv: kv, roots: roots}
+	s := &Store{kv: kv, roots: roots, changed: make(chan struct{})}
 	err := s.read(ctx, identityKey, &s.id)
 	if errors.Is(err, ErrNotFound) {
 		// Never initialize another identity on top of orphaned history.
@@ -258,6 +259,16 @@ func (s *Store) stageRef(ctx context.Context, batch kvstore.Batch, ref nodeapi.O
 // FetchRefs observes one consistent Bucket-wide snapshot. A matching nonzero
 // cursor needs only a point read, without enumerating refs or verifying commits.
 func (s *Store) FetchRefs(ctx context.Context, since uint64) (*nodeapi.RefSnapshot, error) {
+	return s.fetchRefs(ctx, since, 0)
+}
+
+// PushRefs stops enumerating once the optional response budget is exceeded.
+// The caller must also check the size of the serialized snapshot envelope.
+func (s *Store) PushRefs(ctx context.Context, maxBytes int) (*nodeapi.RefSnapshot, error) {
+	return s.fetchRefs(ctx, 0, maxBytes)
+}
+
+func (s *Store) fetchRefs(ctx context.Context, since uint64, maxBytes int) (*nodeapi.RefSnapshot, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	revision, err := s.refRevision(ctx)
@@ -267,26 +278,54 @@ func (s *Store) FetchRefs(ctx context.Context, since uint64) (*nodeapi.RefSnapsh
 	if since == revision {
 		return &nodeapi.RefSnapshot{Revision: revision, Unchanged: true}, nil
 	}
-	refs, err := s.Branches(ctx)
+	refs, err := s.branches(ctx, maxBytes)
 	if err != nil {
 		return nil, err
 	}
-	return &nodeapi.RefSnapshot{Revision: revision, Branches: refs}, nil
+	return &nodeapi.RefSnapshot{Revision: revision, DefaultBranch: "main", Branches: refs}, nil
+}
+
+// WatchHead takes the subscription and both revisions under the publication
+// lock. All observers share one channel until the next durable ref change.
+func (s *Store) WatchHead(ctx context.Context, branch string) (nodeapi.ObservedHead, uint64, <-chan struct{}, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	head, err := s.Head(ctx, branch)
+	if err != nil {
+		return nodeapi.ObservedHead{}, 0, nil, err
+	}
+	revision, err := s.refRevision(ctx)
+	return head, revision, s.changed, err
+}
+
+func (s *Store) notifyChange() {
+	close(s.changed)
+	s.changed = make(chan struct{})
 }
 
 func (s *Store) Branches(ctx context.Context) ([]nodeapi.ObservedHead, error) {
+	return s.branches(ctx, 0)
+}
+
+func (s *Store) branches(ctx context.Context, maxBytes int) ([]nodeapi.ObservedHead, error) {
 	start := []byte(refPrefix)
 	it := s.kv.NewIterator(ctx, start, kvstore.PrefixEnd(start))
 	defer it.Close()
 	var refs []nodeapi.ObservedHead
 	var main bool
+	size := 0
 	for it.Next() {
 		name, ok := strings.CutPrefix(string(it.Key()), refPrefix)
 		if !ok {
 			return nil, kvstore.ErrIteratorOutOfRange
 		}
 		var ref nodeapi.ObservedHead
-		if err := json.Unmarshal(it.Value(), &ref); err != nil {
+		data := it.Value()
+		size += len(data)
+		if maxBytes > 0 && size > maxBytes {
+			return nil, fmt.Errorf("Bucket ref snapshot exceeds %d bytes", maxBytes)
+		}
+		if err := json.Unmarshal(data, &ref); err != nil {
 			return nil, err
 		}
 		if err := s.checkRef(ctx, name, ref); err != nil {

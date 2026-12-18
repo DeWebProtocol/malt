@@ -47,7 +47,11 @@ func (s *PlanService) SyncWithOptions(ctx context.Context, message string, opts 
 	if opts.Watch && conflict.Push.Result.Status != "branched" {
 		return result, err
 	}
-	root, trustErr := s.acceptedObservedRoot(ctx, cid.Undef)
+	refs, trustErr := s.syncObservation(ctx, result)
+	if trustErr != nil {
+		return result, errors.Join(err, trustErr)
+	}
+	root, trustErr := s.checkObservedRoot(refs, cid.Undef)
 	if trustErr != nil {
 		return result, trustErr
 	}
@@ -58,6 +62,20 @@ func (s *PlanService) SyncWithOptions(ctx context.Context, message string, opts 
 		return result, mergeErr
 	}
 	return s.syncLocked(ctx, message, syncBackup)
+}
+
+// A fresh Push already checked and saved the Bucket snapshot. A conflict
+// recovered from history needs a new observation, even after a prior error.
+func (s *PlanService) syncObservation(ctx context.Context, result *Result) (bucketsync.Workspace, error) {
+	if result != nil && !result.ReconciledPending {
+		if result.Push.Observed != nil {
+			return *result.Push.Observed, nil
+		}
+		if result.Push.FetchError != "" {
+			return bucketsync.Workspace{}, fmt.Errorf("push acknowledged, refresh Bucket refs on the next sync: %s", result.Push.FetchError)
+		}
+	}
+	return s.sync.Observe(ctx)
 }
 
 // Foreground and background sync share the same operation lease and fetch
@@ -72,7 +90,7 @@ func (s *PlanService) syncLocked(ctx context.Context, message string, mode backu
 	if err != nil {
 		return result, err
 	}
-	workspace, err := s.sync.Observe(ctx)
+	workspace, err := s.syncObservation(ctx, result)
 	if err != nil {
 		return result, err
 	}
@@ -90,13 +108,18 @@ func (s *PlanService) syncLocked(ctx context.Context, message string, mode backu
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if root.String() != result.LocalRoot {
-		result.LocalCommit = workspace.Remote.CommitID
+	checkoutPending := result.CheckoutPending
+	install := root.String() != result.LocalRoot
+	if install {
 		result.Skipped = false
-		if _, err := s.installSync(ctx, root, result); err != nil {
+		if err := s.installSync(ctx, root, workspace.Remote, result); err != nil {
 			return result, err
 		}
-	} else if result.Skipped {
+	}
+	// Keep the published index until checkout and the base update complete.
+	// Recovery uses the committed install's index for any subsequent edits.
+	if !checkoutPending && (install || result.Skipped) {
+		result.LocalCommit = workspace.Remote.CommitID
 		if err := s.history.RecordResult(s.plan.ID, *result); err != nil {
 			return result, err
 		}
@@ -106,17 +129,32 @@ func (s *PlanService) syncLocked(ctx context.Context, message string, mode backu
 			return result, err
 		}
 	}
-	if !result.RetriedPending {
+	if checkoutPending {
+		result.LocalCommit = workspace.Remote.CommitID
+		result.CheckoutPending = false
+		if err := s.history.RecordResult(s.plan.ID, *result); err != nil {
+			return result, err
+		}
+		if err := removeInstallTransaction(s.syncTransactionPath() + ".installed"); err != nil {
+			return result, err
+		}
+	}
+	// A merged checkout can deliberately leave later edits for the next scan.
+	if !result.RetriedPending && !checkoutPending {
 		idx.Scanned(ctx, s.plan.ID)
 	}
 	return result, nil
 }
 
-func (s *PlanService) installSync(ctx context.Context, root cid.Cid, result *Result) (*Result, error) {
+func (s *PlanService) installSync(ctx context.Context, root cid.Cid, target bucketsync.Head, result *Result) error {
 	indexID := result.IndexID
-	fingerprints, err := s.installBindings(ctx, root, result.BindingFingerprints, &indexID)
+	var completion *checkoutCompletion
+	if result.CheckoutPending {
+		completion = &checkoutCompletion{CandidateRoot: result.CandidateRoot, CandidateID: result.Push.Result.Candidate.ID, Target: target}
+	}
+	fingerprints, err := s.installBindings(ctx, root, result.BindingFingerprints, &indexID, completion)
 	if err != nil {
-		return result, err
+		return err
 	}
 	now := time.Now().UTC()
 	result.LocalRoot = root.String()
@@ -126,10 +164,7 @@ func (s *PlanService) installSync(ctx context.Context, root cid.Cid, result *Res
 	result.SourceFingerprint = combinedFingerprint(fingerprints)
 	result.BindingFingerprints = fingerprints
 	result.CompletedAt = now
-	if err := s.history.RecordResult(s.plan.ID, *result); err != nil {
-		return result, err
-	}
-	return result, nil
+	return nil
 }
 
 func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid.Cid) (resultErr error) {
@@ -429,7 +464,7 @@ func (s *PlanService) ResolveConflict(
 		if err != nil {
 			return nil, err
 		}
-		installed, err = s.installBindings(ctx, root, fingerprints, &indexID)
+		installed, err = s.installBindings(ctx, root, fingerprints, &indexID, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -514,7 +549,7 @@ func (s *PlanService) installManualConflictCheckout(ctx context.Context, root ci
 	return indexID, s.installAccepted(ctx, root, s.syncTransactionPath(), entries)
 }
 
-func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expectedFingerprints map[string]string, indexID *string) (installed map[string]string, resultErr error) {
+func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expectedFingerprints map[string]string, indexID *string, completion *checkoutCompletion) (installed map[string]string, resultErr error) {
 	journalPath := s.syncTransactionPath()
 	if err := (installer{planID: s.plan.ID}).recoverInstallTransaction(journalPath); err != nil {
 		return nil, err
@@ -536,6 +571,13 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 	}
 	installed = make(map[string]string, len(s.plan.Bindings))
 	index := make(idx.Index)
+	var previous idx.Index
+	if completion != nil || dataset.plain != nil && *indexID != "" {
+		previous, err = idx.Load(s.indexDir(), *indexID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for _, binding := range s.plan.Bindings {
 		entry, err := prepareInstallEntry(binding.Name, binding.Source, ".malt-sync-")
 		if err != nil {
@@ -560,11 +602,6 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 		_ = parent.Close()
 		var restoreErr error
 		if dataset.plain != nil && *indexID != "" {
-			previous, readErr := idx.Load(s.indexDir(), *indexID)
-			if readErr != nil {
-				_ = nextRoot.Close()
-				return nil, readErr
-			}
 			restoreErr = dataset.plain.restoreWorkspace(ctx, dataset, nextRoot, previous[binding.ID])
 		} else {
 			restoreErr = s.filesystem.RestoreBindingRoot(ctx, dataset, binding.ID, nextRoot, s.keyResolver())
@@ -583,6 +620,11 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 		}
 	}
 
+	if completion != nil {
+		if err := s.planMergedCheckout(ctx, previous, index, entries); err != nil {
+			return nil, err
+		}
+	}
 	for i := range entries {
 		info, err := os.Lstat(entries[i].Destination)
 		if err == nil {
@@ -603,6 +645,10 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 	*indexID, err = index.Save(s.indexDir())
 	if err != nil {
 		return nil, err
+	}
+	if completion != nil {
+		completion.IndexID, completion.Fingerprints = *indexID, installed
+		entries[0].Completion = completion
 	}
 	cleanupStaging = false
 	return installed, s.installAccepted(ctx, root, journalPath, entries)

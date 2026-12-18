@@ -105,7 +105,7 @@ func TestIgnoreCLIWorkspaceRulesAndBindingPreview(t *testing.T) {
 			if !allowHead {
 				t.Fatal("preview tried to change workspace refs")
 			}
-			body = `{"revision":1,"branches":[{"bucket_id":"docs","name":"main","kind":"main","state":"open","revision":0}]}`
+			body = `{"revision":1,"default_branch":"main","branches":[{"bucket_id":"docs","name":"main","kind":"main","state":"open","revision":0}]}`
 		default:
 			t.Fatalf("unexpected request %s", req.URL)
 		}

@@ -13,6 +13,15 @@ func TestWatchWakeRespectsFailureBackoff(t *testing.T) {
 	if attempt.due(now) {
 		t.Fatal("one-way backup interval was ignored")
 	}
+	attempt.remoteChanged = true
+	if !attempt.due(now) {
+		t.Fatal("remote change did not shorten polling interval")
+	}
+	attempt.failed = true
+	if attempt.due(now) {
+		t.Fatal("remote change bypassed failure backoff")
+	}
+	attempt.remoteChanged, attempt.failed = false, false
 	attempt.watch = workspace.NewWatch("docs", []string{t.TempDir()})
 	defer attempt.watch.Close()
 	if !attempt.due(now) {

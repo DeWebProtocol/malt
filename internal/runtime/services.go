@@ -200,6 +200,7 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 		s.ProtectedPaths(cfg),
 		statePath, statePath+".lock", operationLock,
 		operationLock+".sync-transaction.json", operationLock+".restore-transaction.json",
+		operationLock+".sync-transaction.json.installed",
 		operationLock+".conflicts", operationLock+".encrypted-snapshots",
 		operationLock+".index", operationLock+".outbox", PlanIgnorePath(cfg, plan.ID),
 	)

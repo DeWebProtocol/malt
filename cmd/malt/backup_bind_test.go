@@ -89,7 +89,7 @@ func TestBackupBindRequiresRestoreForNonemptyBranch(t *testing.T) {
 					if !tc.create || created > 0 {
 						refs += "," + explicit
 					}
-					body = `{"revision":3,"branches":[` + refs + `]}`
+					body = `{"revision":3,"default_branch":"main","branches":[` + refs + `]}`
 				case "POST /v1/buckets/docs/branches":
 					created++
 					body = explicit

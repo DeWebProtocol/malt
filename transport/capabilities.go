@@ -81,7 +81,8 @@ func commitFromBucketCommit(value BucketCommit) nodeapi.Commit {
 
 func applyResultFromBucketPush(value BucketPushResult) nodeapi.ApplyResult {
 	result := nodeapi.ApplyResult{
-		Status: value.Status, Head: observedHeadFromBucketRef(value.Head),
+		BucketHead: value.BucketHead,
+		Status:     value.Status, Head: observedHeadFromBucketRef(value.Head),
 		Candidate: commitFromBucketCommit(value.Candidate), Commit: commitFromBucketCommit(value.Commit),
 		MergeBase: value.MergeBase,
 		Conflicts: make([]nodeapi.Conflict, len(value.Conflicts)),

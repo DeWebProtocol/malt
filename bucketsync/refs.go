@@ -26,7 +26,7 @@ func (w Workspace) RemoteConflicts() []string {
 
 // fetchRefs never holds the state lock during a network operation. An intervening
 // fetch may have installed a newer snapshot by the time this response arrives.
-func (s *Service) fetchRefs(ctx context.Context, reader nodeapi.RefReader, advance bool) (Workspace, error) {
+func (s *Service) fetchRefs(ctx context.Context, reader nodeapi.RefReader, advance bool, receipt *nodeapi.ApplyResult) (Workspace, error) {
 	scope := reader.RefScope()
 	if scope == "" {
 		return Workspace{}, fmt.Errorf("missing remote ref scope")
@@ -49,32 +49,17 @@ func (s *Service) fetchRefs(ctx context.Context, reader nodeapi.RefReader, advan
 
 	var result Workspace
 	err = s.withState(advance || !update.Unchanged, func() error {
-		w := s.workspace()
-		refs := update
-		if w.Refs != nil && w.Refs.Revision >= update.Revision {
-			refs = w.Refs
-		} else if update.Unchanged {
-			return fmt.Errorf("Bucket ref cache changed during fetch")
-		}
-		selected, err := refs.Head(s.branch)
+		w, err := s.mergeRefs(s.workspace(), scope, update)
 		if err != nil {
 			return err
 		}
-		head, err := headFromRef(selected)
-		if err != nil {
-			return err
+		if receipt != nil && !w.Refs.Covers(*receipt) {
+			return fmt.Errorf("Bucket ref snapshot does not include published commit")
 		}
-		if head.Revision < w.Remote.Revision {
-			return fmt.Errorf("Bucket ref snapshot predates observed branch head")
-		}
-		if w.Remote, err = monotonicHead(w.Remote, head); err != nil {
-			return err
-		}
-		w.Refs, w.RefScope = refs, scope
 		if advance {
 			w.Initialized = true
 			if !hasPending(w.Stashes) {
-				if w.Base, err = monotonicHead(w.Base, head); err != nil {
+				if w.Base, err = monotonicHead(w.Base, w.Remote); err != nil {
 					return err
 				}
 			}
@@ -87,4 +72,30 @@ func (s *Service) fetchRefs(ctx context.Context, reader nodeapi.RefReader, advan
 		return nil
 	})
 	return result, err
+}
+
+// mergeRefs runs under the workspace lock for both fetch and push. A remote
+// observation can advance independently of a locally installed edit base.
+func (s *Service) mergeRefs(w Workspace, scope string, refs *nodeapi.RefSnapshot) (Workspace, error) {
+	if w.Refs != nil && w.Refs.Revision >= refs.Revision {
+		refs = w.Refs
+	} else if refs.Unchanged {
+		return w, fmt.Errorf("Bucket ref cache changed during fetch")
+	}
+	selected, err := refs.Head(s.branch)
+	if err != nil {
+		return w, err
+	}
+	head, err := headFromRef(selected)
+	if err != nil {
+		return w, err
+	}
+	if head.Revision < w.Remote.Revision {
+		return w, fmt.Errorf("Bucket ref snapshot predates observed branch head")
+	}
+	if w.Remote, err = monotonicHead(w.Remote, head); err != nil {
+		return w, err
+	}
+	w.Refs, w.RefScope = refs, scope
+	return w, nil
 }

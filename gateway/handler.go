@@ -49,6 +49,7 @@ func NewHandler(n *node.Node, token string) (http.Handler, error) {
 		ref, err := n.History.Head(r.Context(), r.URL.Query().Get("branch"))
 		respond(w, 200, ref, err)
 	})
+	mux.HandleFunc("GET "+base+"/head/events", h.headEvents)
 	mux.HandleFunc("GET "+base+"/commits/{id}", func(w http.ResponseWriter, r *http.Request) {
 		commit, err := n.History.GetCommit(r.Context(), r.PathValue("id"))
 		respond(w, 200, commit, err)
@@ -88,6 +89,16 @@ func NewHandler(n *node.Node, token string) (http.Handler, error) {
 			return
 		}
 		result, err := n.History.Push(r.Context(), request)
+		if err == nil {
+			// Do not enlarge a durable receipt or turn a failed observation
+			// into a failed publication. Large sets use a separate fetch.
+			const maxSnapshot = 1 << 20
+			if refs, readErr := n.History.PushRefs(r.Context(), maxSnapshot); readErr == nil {
+				if data, encodeErr := json.Marshal(refs); encodeErr == nil && len(data) <= maxSnapshot {
+					result.BucketHead = refs
+				}
+			}
+		}
 		status := http.StatusCreated
 		if result.Status == "branched" {
 			status = http.StatusConflict

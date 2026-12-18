@@ -20,9 +20,10 @@ type RefReader interface {
 // RefSnapshot carries either the complete set of refs or a conditional hit.
 // Observing refs does not authorize a checkout or establish trust in a Root.
 type RefSnapshot struct {
-	Revision  uint64         `json:"revision"`
-	Unchanged bool           `json:"unchanged,omitempty"`
-	Branches  []ObservedHead `json:"branches,omitempty"`
+	DefaultBranch string         `json:"default_branch,omitempty"`
+	Revision      uint64         `json:"revision"`
+	Unchanged     bool           `json:"unchanged,omitempty"`
+	Branches      []ObservedHead `json:"branches,omitempty"`
 }
 
 // Validate checks the whole observation before any of it replaces a cached view.
@@ -31,7 +32,7 @@ func (r *RefSnapshot) Validate(datasetID string, since uint64) error {
 		return fmt.Errorf("invalid or regressing dataset ref revision")
 	}
 	if r.Unchanged {
-		if r.Revision != since || r.Branches != nil {
+		if r.Revision != since || r.Branches != nil || r.DefaultBranch != "" {
 			return fmt.Errorf("invalid unchanged dataset refs")
 		}
 		return nil
@@ -53,10 +54,26 @@ func (r *RefSnapshot) Validate(datasetID string, since uint64) error {
 			return err
 		}
 	}
-	if !seen["main"] {
-		return fmt.Errorf("dataset refs lack main")
+	if r.DefaultBranch != "main" || !seen[r.DefaultBranch] {
+		return fmt.Errorf("invalid default branch in dataset refs")
 	}
 	return nil
+}
+
+// Covers checks whether a validated snapshot includes a publication. A
+// replay can legitimately return a newer tip than the immutable receipt.
+func (r RefSnapshot) Covers(result ApplyResult) bool {
+	var head, conflict bool
+	for _, ref := range r.Branches {
+		if ref.Name == result.Head.Name {
+			head = ref.Revision > result.Head.Revision ||
+				ref.Revision == result.Head.Revision && ref.CommitID == result.Head.CommitID && ref.Root == result.Head.Root
+		}
+		if b := result.Branch; b != nil && ref.Name == b.Name {
+			conflict = ref.CommitID == b.CommitID && ref.Root == b.Root
+		}
+	}
+	return head && (result.Branch == nil || conflict)
 }
 
 // Head selects a writable branch in a validated full snapshot.

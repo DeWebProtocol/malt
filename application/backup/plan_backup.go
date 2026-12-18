@@ -72,9 +72,36 @@ func (s *PlanService) prepareLocked(ctx context.Context, message string, mode ba
 	if err != nil {
 		return nil, err
 	}
+	if !last.CheckoutPending {
+		if err := s.resumeInstalledCheckout(last); err != nil {
+			return nil, err
+		}
+	}
 	manifestFingerprint, err := s.manifestFingerprint()
 	if err != nil {
 		return nil, err
+	}
+	if last.CheckoutPending {
+		// The published candidate is the working tree's last common snapshot.
+		// Finish checkout before staging edits against a different parent.
+		if mode != syncBackup {
+			return nil, fmt.Errorf("%w: run malt sync %s to check out the published version before committing", ErrPendingWorkspace, s.plan.Name)
+		}
+		if !s.plan.Plain() || last.IndexID == "" || last.LocalRoot == "" || last.LocalRoot != last.CandidateRoot ||
+			!needsCheckout(last.Push) || last.Push.Result.Candidate.Root != last.LocalRoot ||
+			last.Push.Workspace.BucketID != s.plan.BucketID || last.ManifestFingerprint != manifestFingerprint ||
+			last.PlanID != s.plan.ID || last.Branch != s.plan.Branch {
+			return nil, fmt.Errorf("%w: pending checkout does not match this workspace", ErrPendingWorkspace)
+		}
+		if err := s.resumeInstalledCheckout(last); err != nil {
+			return nil, err
+		}
+		// Only this sync's fresh observation may select the checkout target.
+		last.Push.Observed, last.Push.FetchError = nil, ""
+		last.RetriedPending, last.Skipped = false, true
+		last.ChangedBindings = nil
+		last.CompletedAt = time.Now().UTC()
+		return last, nil
 	}
 	previous, err := idx.Load(s.indexDir(), last.IndexID)
 	if err != nil {
@@ -573,6 +600,7 @@ func (s *PlanService) publishCommit(ctx context.Context, pending PendingBackup, 
 	}
 	result.Push = push
 	result.Pending = false
+	result.CheckoutPending = s.plan.Plain() && needsCheckout(push)
 	result.CompletedAt = time.Now().UTC()
 	if push.Result.Status == "branched" {
 		if err := s.history.MarkPendingConflict(candidate.String(), result); err != nil {

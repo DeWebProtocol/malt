@@ -224,26 +224,42 @@ Package `bucketsync` provides the durable runtime workflow used by the CLI.
 New code constructs it with `OpenRemote` or `OpenRemoteBranch` and a
 `nodeapi.DatasetBranch`. The former `Open`/`OpenBranch` Gateway-DTO adapter is removed.
 Call `CurrentBase` before materializing local work, then `Stage` the candidate
-against that captured commit/root/revision. `Push` refuses unstaged candidates,
-observes the selected branch without changing the stash, leaves it pending
-until publication is confirmed, and submits the original base with a stable
-push ID. `Pull` updates
+against that captured commit/root/revision. `Push` refuses unstaged candidates
+and submits the original base with a stable push ID. The server checks that
+base during publication. A preflight read cannot prevent concurrent updates.
+`Pull` updates
 the observed remote head but does not replace a base while pending stashes
 exist. The message and change-set fields are frozen before the first network
-attempt and reused after response loss or process restart; a retry that
+attempt and reused after response loss or process restart. A retry that
 explicitly supplies different values fails locally. Malformed push responses
 leave the durable stash pending. This metadata is distinct from the accepted
 root policy in package `trust`.
 
 The HTTP transport and local history branch implement `nodeapi.RefReader`.
-`FetchRefs(ctx, 0)` returns a complete Bucket snapshot. Pass its revision
+`FetchRefs(ctx, 0)` returns a complete Bucket snapshot with
+`default_branch` set to `main`. Pass its revision
 to receive either an updated snapshot or `Unchanged`. The HTTP endpoint is
 `GET /v1/buckets/{bucket}/branches`, with optional `?since=<revision>`.
 The revision advances with every durable ref change, independently of main.
 `bucketsync.Observe` caches complete snapshots across restarts and selects
 the configured branch from them. It uses `ObserveHead` for capabilities
 that only expose a single branch. `PlanService.Fetch` returns a `FetchResult`
-with the selected `Head` and the cached `Refs`. Failed post-publication
+with the selected `Head` and the cached `Refs`.
+
+`GET /v1/buckets/{bucket}/head/events` streams an initial Head and updates
+over SSE. The optional `branch` query selects the writable branch. The
+`head` frame contains the ordinary Head plus `refs_revision`, which can
+advance when another branch changes. `Client.StreamRefRevisions` reads a
+single bounded connection. Treat notifications as hints to fetch current
+refs. A reconnect starts with the current cursor and can skip intermediate
+revisions.
+
+An acknowledged Push includes its original `head` and can include a
+separate `bucket_head` snapshot of up to 1 MiB. On replay the snapshot
+can be newer than the receipt. `bucketsync.Push` checks that the snapshot
+covers the receipt and any preserved conflict, then reuses it or fetches
+refs separately. The reconciled workspace is available in
+`PushOutcome.Observed` for this operation only. Failed post-publication
 reads appear in `PushOutcome.FetchError` and leave the receipt intact.
 
 Bucket workspace schema version 3 persists branch-qualified workspace keys and

@@ -19,24 +19,20 @@ import (
 type fakeGateway struct {
 	head     transport.ObservedHead
 	result   transport.ApplyResult
-	headErr  error
 	pushErr  error
-	onHead   func()
+	onApply  func()
 	lastPush transport.ApplyRequest
 }
 
 func (f *fakeGateway) ObserveHead(context.Context) (*transport.ObservedHead, error) {
-	if f.onHead != nil {
-		f.onHead()
-	}
-	if f.headErr != nil {
-		return nil, f.headErr
-	}
 	value := f.head
 	return &value, nil
 }
 
 func (f *fakeGateway) ApplyCandidate(_ context.Context, request transport.ApplyRequest) (*transport.ApplyResult, error) {
+	if f.onApply != nil {
+		f.onApply()
+	}
 	f.lastPush = request
 	if f.pushErr != nil {
 		return nil, f.pushErr
@@ -45,7 +41,7 @@ func (f *fakeGateway) ApplyCandidate(_ context.Context, request transport.ApplyR
 	return &value, nil
 }
 
-func TestPushStashesBeforeFetchAndKeepsOriginalBase(t *testing.T) {
+func TestPushStashesBeforeApplyAndKeepsOriginalBase(t *testing.T) {
 	baseRoot := testCID(t, "base")
 	remoteRoot := testCID(t, "remote")
 	candidateRoot := testCID(t, "candidate")
@@ -74,14 +70,14 @@ func TestPushStashesBeforeFetchAndKeepsOriginalBase(t *testing.T) {
 		Commit:    testCommit("cmt_merge", mergedRoot, remoteRoot, []string{"cmt_remote", "cmt_candidate"}, "gateway auto-merge", now),
 		MergeBase: baseRoot.String(),
 	}
-	gateway.onHead = func() {
+	gateway.onApply = func() {
 		workspace, err := service.Status()
 		if err != nil {
 			t.Error(err)
 			return
 		}
 		if len(workspace.Stashes) != 1 || workspace.Stashes[0].Status != "pending" {
-			t.Errorf("workspace was fetched before stash: %#v", workspace)
+			t.Errorf("workspace was pushed before stash: %#v", workspace)
 		}
 		if workspace.Stashes[0].Base.CommitID != "cmt_base" || workspace.Stashes[0].Base.Root != baseRoot.String() {
 			t.Errorf("stash base = %#v", workspace.Stashes[0].Base)
@@ -136,7 +132,7 @@ func TestBranchWorkspacesArePersistedIndependently(t *testing.T) {
 	}
 }
 
-func TestFailedFetchLeavesPendingStash(t *testing.T) {
+func TestFailedPublicationLeavesPendingStash(t *testing.T) {
 	baseRoot := testCID(t, "base")
 	candidateRoot := testCID(t, "candidate")
 	now := time.Now().UTC()
@@ -155,9 +151,9 @@ func TestFailedFetchLeavesPendingStash(t *testing.T) {
 	if _, err := service.Stage(candidateRoot, base, cid.Undef, "offline edit"); err != nil {
 		t.Fatal(err)
 	}
-	gateway.headErr = errors.New("offline")
+	gateway.pushErr = errors.New("offline")
 	if _, err := service.Push(t.Context(), candidateRoot, cid.Undef, "offline edit"); err == nil {
-		t.Fatal("Push succeeded while fetch was offline")
+		t.Fatal("Push succeeded while offline")
 	}
 	workspace, err := service.Status()
 	if err != nil {

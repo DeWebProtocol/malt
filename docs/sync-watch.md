@@ -53,8 +53,9 @@ malt workspace push documents
   rebuilding it. A retry after a lost response uses
   its original parent, signature and operation ID. Publishing requires
   the authenticated author of the commit. An acknowledged remote change
-  can still await local acceptance. A follow-up Fetch refreshes all refs
-  after a fast-forward, merge or conflict. If `push.fetch_error` is present,
+  can still await local acceptance. The client normally refreshes all
+  refs from the Push response. It fetches them separately if the response
+  lacks a usable snapshot. If `push.fetch_error` is present,
   repeat `malt workspace fetch <plan>` to refresh the last snapshot. The
   acknowledged Push remains complete.
 - `malt backup` and `malt sync` combine these steps. A scheduled backup
@@ -201,9 +202,13 @@ the paths before retrying.
 
 ## How watch handles changes
 
-The daemon reads schedules every five seconds and coalesces local
-filesystem events. A change can bring forward the next successful interval.
-The default remote polling interval is 30 seconds and the minimum is five.
+The daemon reads schedules every five seconds. With `--watch` it coalesces
+local filesystem events and subscribes to Bucket changes over SSE. A new
+revision can bring forward the next sync, including after reconnect.
+Notifications already covered by a completed sync can be skipped. Neither
+local nor remote events bypass failure backoff. Periodic checks continue
+even when the stream is unavailable. The default polling interval is
+30 seconds and the minimum is five.
 A continuously watched, unchanged workspace can check the remote Head
 without rereading every local file. A remote change requires a fresh scan.
 A poll after five minutes without a scan rechecks the tree. Missed events,
@@ -256,6 +261,20 @@ parent. An automatic or manual merge keeps paths tracked by either parent.
 New files created while editing the merge result are subject to the local
 ignore rules. The original local branch remains available. A server-generated
 merge is a separate operation.
+
+The `checkout_pending` flag in workspace status means the client still
+needs to reconcile a server merge or a newer tip observed alongside the
+Push receipt with the working tree. Review and accept the observed Root, then run
+`malt sync <plan>` or let watch finish the checkout. If the Root matches
+the local snapshot, only the branch base needs to advance. Otherwise the
+client compares the published local index, current files and verified
+incoming tree. Independent edits made after the commit remain dirty for
+the next commit. Overlapping edits stop checkout and leave the files in
+place. Save a separate copy of those edits and compare with a fresh restore
+before retrying. A one-way backup cannot install an outstanding merge.
+If the client stops after installing files, the committed installation
+record identifies the exact index to resume from. Edits made before the
+next sync, including undoing an incoming change, stay local.
 
 Watch checks the Bucket revision even if main has not moved. When a device
 comes back online, the next successful poll refreshes the cached branches.

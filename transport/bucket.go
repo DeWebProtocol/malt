@@ -181,13 +181,14 @@ type BucketPushRequest struct {
 }
 
 type BucketPushResult struct {
-	Status    string           `json:"status"`
-	Head      BucketRef        `json:"head"`
-	Candidate BucketCommit     `json:"candidate"`
-	Commit    BucketCommit     `json:"commit"`
-	Branch    *BucketRef       `json:"branch,omitempty"`
-	MergeBase string           `json:"merge_base,omitempty"`
-	Conflicts []BucketConflict `json:"conflicts,omitempty"`
+	BucketHead *nodeapi.RefSnapshot `json:"bucket_head,omitempty"`
+	Status     string               `json:"status"`
+	Head       BucketRef            `json:"head"`
+	Candidate  BucketCommit         `json:"candidate"`
+	Commit     BucketCommit         `json:"commit"`
+	Branch     *BucketRef           `json:"branch,omitempty"`
+	MergeBase  string               `json:"merge_base,omitempty"`
+	Conflicts  []BucketConflict     `json:"conflicts,omitempty"`
 }
 
 func (c *Client) SelectedBucket() string {
@@ -492,7 +493,12 @@ func (c *Client) PushBucket(ctx context.Context, request BucketPushRequest) (*Bu
 		return nil, err
 	}
 	var result BucketPushResult
-	if err := json.Unmarshal(body, &result); err != nil {
+	// A malformed optional observation must not invalidate a signed receipt.
+	wire := struct {
+		*BucketPushResult
+		Snapshot json.RawMessage `json:"bucket_head"`
+	}{BucketPushResult: &result}
+	if err := json.Unmarshal(body, &wire); err != nil {
 		return nil, fmt.Errorf("decode gateway Bucket push response: %w", err)
 	}
 	if resp.StatusCode == http.StatusConflict && result.Status != "branched" {
@@ -506,6 +512,10 @@ func (c *Client) PushBucket(ctx context.Context, request BucketPushRequest) (*Bu
 	}
 	if err := c.validatePushResult(request, result, resp.StatusCode); err != nil {
 		return nil, err
+	}
+	var snapshot nodeapi.RefSnapshot
+	if json.Unmarshal(wire.Snapshot, &snapshot) == nil && snapshot.Validate(c.bucketID, 0) == nil && snapshot.Covers(applyResultFromBucketPush(result)) {
+		result.BucketHead = &snapshot
 	}
 	return &result, nil
 }
