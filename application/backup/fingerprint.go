@@ -63,6 +63,12 @@ func openPinnedSource(source string) (*os.Root, string, error) {
 }
 
 func fingerprintPinnedSource(ctx context.Context, root *os.Root, displayName string) (string, error) {
+	return visitPinnedSource(ctx, root, displayName, nil)
+}
+
+// The visitor consumes regular-file bytes from the same pinned handle that
+// supplies the snapshot fingerprint. Never reopen a user path to index it.
+func visitPinnedSource(ctx context.Context, root *os.Root, displayName string, visit func(relative string, info os.FileInfo, body io.Reader) error) (string, error) {
 	if root == nil || displayName == "" {
 		return "", fmt.Errorf("fingerprint backup source: pinned source is incomplete")
 	}
@@ -90,6 +96,11 @@ func fingerprintPinnedSource(ctx context.Context, root *os.Root, displayName str
 		binary.BigEndian.PutUint64(metadata[8:16], uint64(info.Size()))
 		binary.BigEndian.PutUint64(metadata[16:24], uint64(info.ModTime().UnixNano()))
 		_, _ = hash.Write(metadata[:])
+		if visit != nil && !info.Mode().IsRegular() {
+			if err := visit(relative, info, nil); err != nil {
+				return err
+			}
+		}
 		switch {
 		case info.Mode()&os.ModeSymlink != 0:
 			target, err := root.Readlink(rootName)
@@ -110,7 +121,20 @@ func fingerprintPinnedSource(ctx context.Context, root *os.Root, displayName str
 				}
 				return fmt.Errorf("backup source file changed while it was opened: %s", displayPath)
 			}
-			_, copyErr := io.Copy(hash, &contextReader{ctx: ctx, reader: file})
+			reader := &contextReader{ctx: ctx, reader: file}
+			var copyErr error
+			if visit == nil {
+				_, copyErr = io.Copy(hash, reader)
+			} else {
+				copyErr = visit(relative, info, io.TeeReader(reader, hash))
+				if copyErr == nil {
+					if n, err := io.Copy(io.Discard, reader); err != nil {
+						copyErr = err
+					} else if n != 0 {
+						copyErr = fmt.Errorf("incomplete read of %s", displayPath)
+					}
+				}
+			}
 			closeErr := file.Close()
 			if copyErr != nil {
 				return copyErr

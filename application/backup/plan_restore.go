@@ -10,13 +10,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dewebprotocol/malt-client/bucketsync"
 	"github.com/dewebprotocol/malt-client/internal/filelock"
-	encryptedfs "github.com/dewebprotocol/malt-client/unixfs/encrypted"
+	idx "github.com/dewebprotocol/malt-client/workspace"
 	cid "github.com/ipfs/go-cid"
 )
 
 // RestoreTo restores the entire remote plan into one destination. Every
-// binding is placed below its encrypted manifest path name; callers cannot
+// binding is placed below its local or manifest path name. Callers cannot
 // select a remote subpath.
 func (s *PlanService) RestoreTo(ctx context.Context, destination string, overwrite bool) error {
 	return s.restoreTo(ctx, destination, overwrite, nil)
@@ -29,9 +30,11 @@ type RestoredBranch struct {
 	Plan         Plan
 	Root         cid.Cid
 	fingerprints map[string]string
+	index        idx.Index
+	head         bucketsync.Head
 }
 
-// RestoreBranchTo restores a complete Bucket branch using its encrypted manifest.
+// RestoreBranchTo reconstructs a local mapping for a complete Bucket branch.
 func (s *PlanService) RestoreBranchTo(ctx context.Context, destination string, overwrite bool) (RestoredBranch, error) {
 	var restored RestoredBranch
 	if err := s.restoreTo(ctx, destination, overwrite, &restored); err != nil {
@@ -58,7 +61,7 @@ func (s *PlanService) RecordRestoredBaseline(ctx context.Context, restored Resto
 	// Both the trusted alias and the working files can change after the
 	// atomic install. Neither is evidence of what was originally installed.
 	if !restored.Root.Defined() || restored.Plan.ID != s.plan.ID || restored.Plan.Name != s.plan.Name ||
-		restored.Plan.BucketID != s.plan.BucketID || restored.Plan.Branch != s.plan.Branch ||
+		restored.Plan.Layout != s.plan.Layout || restored.Plan.Encryption != s.plan.Encryption || restored.Plan.BucketID != s.plan.BucketID || restored.Plan.Branch != s.plan.Branch ||
 		len(restored.fingerprints) == 0 || !slices.Equal(restored.Plan.Bindings, s.plan.Bindings) {
 		return nil, fmt.Errorf("installed branch does not match the registered backup plan")
 	}
@@ -69,9 +72,16 @@ func (s *PlanService) RecordRestoredBaseline(ctx context.Context, restored Resto
 		return nil, err
 	}
 	now := time.Now().UTC()
-	result := &Result{
+	var indexID string
+	if restored.index != nil {
+		indexID, err = restored.index.Save(s.indexDir())
+		if err != nil {
+			return nil, err
+		}
+	}
+	result := &Result{IndexID: indexID, LocalCommit: restored.head.CommitID,
 		PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch,
-		Source: s.plan.ID, Profile: encryptedfs.ProfileID, CandidateRoot: root.String(), LocalRoot: root.String(),
+		Source: s.plan.ID, Profile: s.profile(), CandidateRoot: root.String(), LocalRoot: root.String(),
 		SourceFingerprint:   combinedFingerprint(fingerprints),
 		BindingFingerprints: fingerprints, ManifestFingerprint: manifestFingerprint,
 		CompletedAt: now,
@@ -93,13 +103,17 @@ func (s *PlanService) restoreTo(ctx context.Context, destination string, overwri
 	if err := (installer{planID: s.plan.ID}).recoverInstallTransaction(s.restoreTransactionPath()); err != nil {
 		return err
 	}
-	root, err := s.acceptedObservedRoot(ctx, cid.Undef)
+	refs, err := s.sync.Observe(ctx)
+	if err != nil {
+		return err
+	}
+	root, err := s.checkObservedRoot(refs, cid.Undef)
 	if err != nil {
 		return err
 	}
 	dataset, err := s.loadDataset(ctx, root)
 	if err != nil {
-		return fmt.Errorf("load encrypted filesystem for restore: %w", err)
+		return fmt.Errorf("load filesystem for restore: %w", err)
 	}
 	manifest := planManifestFromDataset(dataset.manifest)
 	if destination == "" {
@@ -153,8 +167,15 @@ func (s *PlanService) restoreTo(ctx context.Context, destination string, overwri
 	err = s.restoreBindings(ctx, dataset, manifest, nextRoot)
 	if err == nil && restored != nil {
 		restored.fingerprints = make(map[string]string, len(manifest.Bindings))
+		restored.index = make(idx.Index)
 		for _, binding := range manifest.Bindings {
-			restored.fingerprints[binding.ID], err = fingerprintRootedDirectory(ctx, nextRoot, binding.PathName, binding.PathName)
+			sub, openErr := nextRoot.OpenRoot(binding.PathName)
+			if openErr != nil {
+				err = openErr
+				break
+			}
+			restored.fingerprints[binding.ID], restored.index[binding.ID], err = indexTree(ctx, sub, binding.PathName, s.plan.Plain())
+			err = errors.Join(err, sub.Close())
 			if err != nil {
 				break
 			}
@@ -190,9 +211,15 @@ func (s *PlanService) restoreTo(ctx context.Context, destination string, overwri
 				PathName: binding.PathName, CreatedAt: now,
 			}
 		}
+		if refs.Base != refs.Remote || !refs.Initialized {
+			if err := s.sync.AdvanceBase(refs.Base, refs.Remote); err != nil {
+				return err
+			}
+		}
 		restored.Root = root
+		restored.head = refs.Remote
 		restored.Plan = Plan{
-			ID: manifest.PlanID, Name: manifest.PlanName,
+			ID: manifest.PlanID, Name: manifest.PlanName, Layout: s.plan.Layout, Encryption: s.plan.Encryption,
 			BucketID: s.plan.BucketID, BucketName: s.plan.BucketName, Branch: manifest.Branch,
 			Bindings: restoredBindings, Enabled: true, CreatedAt: now, UpdatedAt: now,
 		}

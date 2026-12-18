@@ -16,6 +16,7 @@ import (
 	"github.com/dewebprotocol/malt-client/internal/filelock"
 	"github.com/dewebprotocol/malt-client/internal/securefile"
 	"github.com/dewebprotocol/malt-client/internal/strictjson"
+	"github.com/dewebprotocol/malt-client/nodeapi"
 	encryptedfs "github.com/dewebprotocol/malt-client/unixfs/encrypted"
 )
 
@@ -37,19 +38,24 @@ type historyFile struct {
 	Conflict *ConflictCheckout    `json:"conflict_checkout,omitempty"`
 }
 
-// PendingBackup is the durable publication journal for an encrypted snapshot.
+// PendingBackup is the durable publication journal for a local snapshot.
 // It lets a later daemon or CLI process reuse the already staged candidate and
 // its frozen Bucket push request after a timeout or lost response.
 type PendingBackup struct {
-	BucketID          string    `json:"bucket_id"`
-	PlanID            string    `json:"plan_id"`
-	Message           string    `json:"message"`
-	StashID           string    `json:"stash_id,omitempty"`
-	PushID            string    `json:"push_id,omitempty"`
-	CandidateBase     string    `json:"candidate_base,omitempty"`
-	CandidateRecorded bool      `json:"candidate_recorded,omitempty"`
-	Result            Result    `json:"result"`
-	CreatedAt         time.Time `json:"created_at"`
+	// Resolution is written before moving the local branch reference.
+	// It also covers a restart between the ref update and journal cleanup.
+	Resolution        *Result         `json:"resolution,omitempty"`
+	Frozen            bool            `json:"frozen,omitempty"`
+	SignedCommit      *nodeapi.Commit `json:"signed_commit,omitempty"`
+	BucketID          string          `json:"bucket_id"`
+	PlanID            string          `json:"plan_id"`
+	Message           string          `json:"message"`
+	StashID           string          `json:"stash_id,omitempty"`
+	PushID            string          `json:"push_id,omitempty"`
+	CandidateBase     string          `json:"candidate_base,omitempty"`
+	CandidateRecorded bool            `json:"candidate_recorded,omitempty"`
+	Result            Result          `json:"result"`
+	CreatedAt         time.Time       `json:"created_at"`
 }
 
 type BindingConflict struct {
@@ -62,6 +68,7 @@ type BindingConflict struct {
 // prepared for a user's merge tool. It never lives inside a bound directory
 // and therefore cannot be included in a subsequent encrypted snapshot.
 type ConflictCheckout struct {
+	RemoteHead bucketsync.Head   `json:"remote_head"`
 	PlanID     string            `json:"plan_id"`
 	StashID    string            `json:"stash_id"`
 	Branch     string            `json:"branch"`
@@ -223,6 +230,10 @@ func (h *History) MarkPendingStaged(candidate string, stash bucketsync.Stash) er
 		}
 		value.Pending.StashID = stash.ID
 		value.Pending.PushID = stash.PushID
+		if stash.SignedCommit != nil {
+			value.Pending.SignedCommit = stash.SignedCommit
+			value.Pending.Result.LocalCommit = stash.SignedCommit.ID
+		}
 		return nil
 	})
 }
@@ -301,12 +312,19 @@ func (h *History) RecordResult(name string, result Result) error {
 }
 
 func (h *History) RecordPlanAttempt(name string, at time.Time) error {
+	return h.recordAttempt(name, at, time.Time{})
+}
+
+func (h *History) recordAttempt(name string, at, revision time.Time) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return fmt.Errorf("backup plan attempt name is empty")
 	}
 	return h.update(name, func(value *PlanState) {
 		value.LastCheckedAt = at.UTC()
+		if value.LastAttemptAt.Before(revision) {
+			value.FailureCount = 0
+		}
 		value.LastAttemptAt = at.UTC()
 		value.AttemptActive = true
 	})
@@ -458,7 +476,10 @@ func RunScheduledPlan(ctx context.Context, runner PlanRunner, history *History, 
 	if !plan.Enabled || plan.Every <= 0 || plan.UpdatedAt.IsZero() {
 		return time.Time{}, fmt.Errorf("schedule for %s is inactive", plan.Name)
 	}
-	if err := history.RecordPlanAttempt(plan.ID, now); err != nil {
+	if state.LastAttemptAt.Before(plan.UpdatedAt) {
+		state.FailureCount = 0
+	}
+	if err := history.recordAttempt(plan.ID, now, plan.UpdatedAt); err != nil {
 		return now.Add(time.Minute), err
 	}
 	run := runner.BackupPlans

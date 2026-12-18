@@ -19,6 +19,7 @@ import (
 	"github.com/dewebprotocol/malt-client/internal/bucketbranch"
 	localruntime "github.com/dewebprotocol/malt-client/internal/runtime"
 	gatewayclient "github.com/dewebprotocol/malt-client/transport"
+	"github.com/dewebprotocol/malt-client/workspace"
 	cid "github.com/ipfs/go-cid"
 	"github.com/spf13/cobra"
 )
@@ -144,19 +145,33 @@ func runBackupBind(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	format := bucketValue.Format()
+	selectedOptions.ExpectedBucketFormat = &format
 	selected, err := gatewayclient.New(selectedOptions)
 	if err != nil {
-		return err
-	}
-	if err := ensureBucketBranch(cmd.Context(), selected, branch, bindCreateBranch); err != nil {
 		return err
 	}
 	store, err := clientbackup.OpenPlanStore(cfg.Backup.PlansPath)
 	if err != nil {
 		return err
 	}
+	_, bound, err := store.FindTarget(bucketValue.ID, branch)
+	if err != nil {
+		return err
+	}
+	if err := ensureBucketBranch(cmd.Context(), selected, branch, bindCreateBranch, bound); err != nil {
+		return err
+	}
+	if !bound {
+		// ensureBucketBranch verified a zero-revision empty branch. Pin that
+		// base now. A peer may publish before this device's first backup.
+		if err := localruntime.PinEmptyWorkspace(cfg, selected); err != nil {
+			return err
+		}
+	}
 	plan, binding, err := store.Bind(clientbackup.BindRequest{
 		PlanName: bindPlanName, BucketID: bucketValue.ID, BucketName: bucketValue.Name,
+		Layout: string(bucketValue.Layout), Encryption: string(bucketValue.Encryption),
 		Branch: branch, BindingName: bindName, Source: source, Merge: bindMerge,
 	})
 	if err != nil {
@@ -208,14 +223,32 @@ func resolveBucket(ctx context.Context, client *gatewayclient.Client, selector s
 	return result, nil
 }
 
-func ensureBucketBranch(ctx context.Context, client *gatewayclient.Client, branch string, create bool) error {
+func ensureBucketBranch(ctx context.Context, client *gatewayclient.Client, branch string, create, bound bool) error {
 	want, err := bucketbranch.RefName(branch)
 	if err != nil {
 		return err
 	}
+	check := func(ref gatewayclient.BucketRef, created bool) error {
+		if err := gatewayclient.ValidateBucketHeadForBranch(client.SelectedBucket(), branch, ref); err != nil {
+			return err
+		}
+		// A fresh plan cannot claim a pre-existing tree as its edit base.
+		// Registering it would also prevent discovery by restore --bucket.
+		if !bound && ref.Root != "" {
+			reason := "already has data"
+			if created {
+				reason = "was created with existing data"
+			}
+			return fmt.Errorf("Bucket branch %q %s; no plan was bound. First run `malt restore --bucket %s --branch %s <directory>` in a separate directory", branch, reason, client.SelectedBucket(), branch)
+		}
+		return nil
+	}
 	if want == "main" {
-		_, err := client.BucketHead(ctx)
-		return err
+		head, err := client.BucketHead(ctx)
+		if err != nil {
+			return err
+		}
+		return check(*head, false)
 	}
 	refs, err := client.BucketBranches(ctx)
 	if err != nil {
@@ -223,14 +256,19 @@ func ensureBucketBranch(ctx context.Context, client *gatewayclient.Client, branc
 	}
 	for _, ref := range refs {
 		if ref.Name == want {
-			return nil
+			return check(ref, false)
 		}
 	}
 	if !create {
 		return fmt.Errorf("Bucket branch %q does not exist; create it first or pass --create-branch", branch)
 	}
-	_, err = client.CreateBucketBranch(ctx, branch, "")
-	return err
+	// The Gateway can create an empty branch or inherit main. Check the
+	// actual new ref, without guessing the policy from main's contents.
+	ref, err := client.CreateBucketBranch(ctx, branch, "")
+	if err != nil {
+		return err
+	}
+	return check(*ref, true)
 }
 
 func runConfiguredPlanOperation(cmd *cobra.Command, operation string, selectors []string) error {
@@ -474,10 +512,23 @@ func normalizeCLIPlanBranch(value string) (string, error) {
 type scheduledAttempt struct {
 	revision time.Time
 	next     time.Time
+	failed   bool
+	watch    *workspace.Watch
+}
+
+// Local events may shorten a successful polling interval. They must never
+// defeat the scheduler's persisted retry backoff or its in-memory error delay.
+func (a *scheduledAttempt) due(now time.Time) bool {
+	return !now.Before(a.next) || (!a.failed && a.watch.Changed())
 }
 
 func runConfiguredPlanScheduler(ctx context.Context, runner clientbackup.PlanRunner) {
-	nextAttempt := map[string]scheduledAttempt{}
+	nextAttempt := map[string]*scheduledAttempt{}
+	defer func() {
+		for _, attempt := range nextAttempt {
+			attempt.watch.Close()
+		}
+	}()
 	ticker := time.NewTicker(clientbackup.ScheduleTick)
 	defer ticker.Stop()
 	for {
@@ -490,7 +541,7 @@ func runConfiguredPlanScheduler(ctx context.Context, runner clientbackup.PlanRun
 	}
 }
 
-func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.PlanRunner, nextAttempt map[string]scheduledAttempt) {
+func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.PlanRunner, nextAttempt map[string]*scheduledAttempt) {
 	cfg, err := loadRuntimeConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "malt daemon: load scheduled backup configuration: %v\n", err)
@@ -506,36 +557,66 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 		fmt.Fprintf(os.Stderr, "malt daemon: list scheduled backup plans: %v\n", err)
 		return
 	}
-	now := time.Now().UTC()
+	enabled := make(map[string]time.Time, len(plans))
+	for _, plan := range plans {
+		if plan.Enabled && plan.Every > 0 {
+			enabled[plan.ID] = plan.UpdatedAt
+		}
+	}
+	for id, attempt := range nextAttempt {
+		if revision, ok := enabled[id]; !ok || !revision.Equal(attempt.revision) {
+			attempt.watch.Close()
+			delete(nextAttempt, id)
+		}
+	}
+
 	for _, plan := range plans {
 		if ctx.Err() != nil {
 			return
 		}
+		if _, ok := enabled[plan.ID]; !ok {
+			continue
+		}
 		attempt := nextAttempt[plan.ID]
-		if !plan.Enabled || plan.Every <= 0 || (plan.UpdatedAt.Equal(attempt.revision) && now.Before(attempt.next)) {
+		if attempt == nil {
+			attempt = &scheduledAttempt{revision: plan.UpdatedAt}
+			if plan.Watch {
+				roots := make([]string, len(plan.Bindings))
+				for i, b := range plan.Bindings {
+					roots[i] = b.Source
+				}
+				attempt.watch = workspace.NewWatch(plan.ID, roots)
+			}
+			nextAttempt[plan.ID] = attempt
+		}
+		now := time.Now().UTC()
+		if !attempt.due(now) {
 			continue
 		}
 		history, err := clientbackup.NewHistory(planHistoryPath(cfg, plan.ID))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "malt daemon: open history for plan %s: %v\n", plan.Name, err)
-			nextAttempt[plan.ID] = scheduledAttempt{plan.UpdatedAt, now.Add(time.Minute)}
+			attempt.next, attempt.failed = now.Add(time.Minute), true
 			continue
 		}
 		states, err := history.Snapshot()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "malt daemon: read history for plan %s: %v\n", plan.Name, err)
-			nextAttempt[plan.ID] = scheduledAttempt{plan.UpdatedAt, now.Add(time.Minute)}
+			attempt.next, attempt.failed = now.Add(time.Minute), true
 			continue
 		}
 		state := states[plan.ID]
-		if due := clientbackup.NextScheduledAttempt(plan, state); now.Before(due) {
-			nextAttempt[plan.ID] = scheduledAttempt{plan.UpdatedAt, due}
+		attempt.failed = state.FailureCount > 0 && !state.LastAttemptAt.Before(plan.UpdatedAt)
+		attempt.next = clientbackup.NextScheduledAttempt(plan, state)
+		if !attempt.due(now) {
 			continue
 		}
-		next, err := clientbackup.RunScheduledPlan(ctx, runner, history, plan, state)
+		runCtx, finish := attempt.watch.Begin(ctx, now)
+		next, err := clientbackup.RunScheduledPlan(runCtx, runner, history, plan, state)
+		finish(err == nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "malt daemon: scheduled plan %s failed: %v\n", plan.Name, err)
 		}
-		nextAttempt[plan.ID] = scheduledAttempt{plan.UpdatedAt, next}
+		attempt.next, attempt.failed = next, err != nil
 	}
 }

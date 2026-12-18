@@ -13,6 +13,7 @@ import (
 	clientbackup "github.com/dewebprotocol/malt-client/application/backup"
 	casmemory "github.com/dewebprotocol/malt-client/internal/cas/memory"
 	"github.com/dewebprotocol/malt-client/unixfs/encrypted"
+	"github.com/dewebprotocol/malt-client/writeplan"
 	materialmemory "github.com/dewebprotocol/malt-core/auth/arcset/materializer/memory"
 	"github.com/dewebprotocol/malt-core/auth/commitment/ipa"
 	"github.com/dewebprotocol/malt-core/auth/commitment/kzg"
@@ -97,8 +98,31 @@ func TestEncryptedSnapshotPublishesExactIPARoots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	dir := filepath.Join(t.TempDir(), "outbox")
+	if err := snapshot.Freeze(t.Context(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if len(remote.puts) != 0 || len(remote.roots) != 0 {
+		t.Fatal("freezing an encrypted commit wrote to the remote")
+	}
+	frozen, err := writeplan.Thaw(dir)
+	if err != nil || !frozen.Root.Equals(built.Root) {
+		t.Fatalf("restore frozen snapshot: %v, root %s", err, frozen.Root)
+	}
+	replica := newProfileRemoteBackend(t, maltcid.BackendKindIPA)
+	if err := frozen.Persist(t.Context(), replica, replica); err != nil {
+		t.Fatal(err)
+	}
 	if err := snapshot.Publish(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if len(replica.puts) != len(remote.puts) || len(replica.roots) != len(remote.roots) {
+		t.Fatal("replayed encrypted snapshot differs from direct publication")
+	}
+	for i, block := range replica.puts {
+		if !bytes.Equal(block, remote.puts[i]) || bytes.Contains(block, []byte("value.bin")) {
+			t.Fatalf("block %d did not retain the exact ciphertext", i)
+		}
 	}
 	if maltcid.BackendKindOf(built.Root) != maltcid.BackendKindIPA {
 		t.Fatalf("dataset backend = %s", maltcid.BackendKindOf(built.Root))

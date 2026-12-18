@@ -73,6 +73,20 @@ in-memory key if neither is set. `Options.DeviceName` supplies an optional
 display label. See [signed publication](node-api.md#signed-publication)
 for supported formats, verification and retries.
 
+`CreateBucketWithFormat` accepts a `transport.BucketFormat`. The zero value
+creates an ordinary Flat UnixFS Bucket. An ordinary Bucket can also select
+`BucketLayoutRootedV1`. Set `Encryption: transport.BucketEncryptionE2EE` for
+end-to-end encryption, which requires Flat. Both `ListBuckets` and `GetBucket`
+report the selected format. A bound plan pins that choice locally. Its
+operation-scoped client uses `Options.ExpectedBucketFormat` to check the
+selected Bucket before sending authenticated data requests. Construction and
+offline signing require no metadata request.
+
+`SigningAuthor` reads the authenticated principal from the signing-info
+endpoint. `PrepareLocalCommit` can use a previously observed author to sign a
+frozen request while offline. When publishing an existing signature, the
+client rechecks the author against the live identity before sending the push.
+
 Interactive device login uses `Options.DeviceAuthorizer` instead. The
 authorizer adds a fresh proof-of-possession signature after the request body
 and URI are final; `TenantBearerToken` and `DeviceAuthorizer` are mutually
@@ -257,23 +271,33 @@ recording. The caller injects a narrow `add.Materializer` typed authentication a
 capability and CAS; Cobra and concrete Gateway DTOs are not part of this
 package. The superseded Gateway DTO aliases and constructors are removed.
 
-`application/backup` composes the runtime-owned encrypted filesystem profile
-with Bucket synchronization ports. `PlanStore` persists complete Branch plans
-and their disjoint local bindings. Under the Plan operation lock,
-`PlanService.Backup` first recovers its Plan-exclusive ciphertext snapshot
-namespace, rejects pending or conflicted workspace state, then stages encrypted
-blocks in its owner-local CAS, computes Prefix/Positional Roots with MALT Core, and
-requires exact Gateway CID/root equality before Bucket stage and push. Normal
-cleanup failures are returned and crash leftovers are retried on the next
-invocation. Unchanged bindings and manifest ciphertext are reused only from a
-locally accepted, fully verified base. It returns the exact fast-forward, merge,
-or conflict-branch outcome. `PlanService.Sync` then
-verifies and atomically installs every binding from the final remote root.
-`PlanService.RestoreTo` restores the complete encrypted dataset; it does not
-accept an unverified remote subpath selector. `RestoreBranchTo` reconstructs a
-Plan from the verified encrypted dataset manifest for a new device. The old
-tar/gzip snapshot, single-snapshot Service, Restore, Job, and Scheduler models
-are removed rather than retained as parallel compatibility paths.
+`application/backup.PlanStore` persists each Bucket branch's format and
+disjoint local bindings. `NewPlainPlanFilesystem` maps the ordinary UnixFS
+root to one working directory without a backup keyring. `NewPlanFilesystem`
+uses the encrypted filesystem profile and supports multiple bindings.
+`PlanService.RestoreTo` restores a complete dataset. `RestoreBranchTo` can
+discover the encrypted manifest or establish a single ordinary workspace on
+a new device.
+
+Under the same plan lease, `PlanService` provides four workspace operations.
+
+- `WorkspaceStatus` compares disk contents with the local index and reports
+  the local, remote and accepted states separately.
+- `Fetch` updates the observed remote ref and records its Root for review.
+  It leaves the working files, original edit base and acceptance unchanged.
+- `Commit` freezes one pending signed snapshot and its original parent.
+  A plan supports a single unpublished commit. Publish that commit before
+  staging subsequent working-tree edits. Initialize the branch, commitment
+  profile and signing identity online first. Later commits can use the
+  initialized local state offline.
+- `Push` replays the frozen snapshot and signature without rescanning files.
+  A lost response can be retried with the same publication identity.
+
+`Backup` combines local snapshotting and publication. `Sync` also fetches
+the remote ref and checks local acceptance before checkout. Manual and
+scheduled sync share this path. A verified checkout updates changed paths
+and retains displaced files for recovery. Remote publication alone cannot
+authorize a checkout.
 
 `unixfs/encrypted` owns `malt.encrypted-unixfs/v1`. Its local snapshot builder emits encrypted
 dataset/directory/file manifests, opaque HMAC-derived Prefix tokens, and
@@ -747,16 +771,21 @@ malt rm <trusted-root|alias> <path>
 malt merkledag resolve <trusted-root-cid> [path]
 malt merkledag cat <trusted-root-cid> [path] [--offset N --length N]
 malt bucket list
+malt bucket create <name> [--layout flat-v1|rooted-v1] [--encryption e2ee]
 malt bucket pull
 malt bucket status
 malt bucket stage <candidate-root-cid> --base-commit <commit> --base-root <root> --base-revision <revision>
 malt bucket push <candidate-root-cid> [-m message]
 malt bucket branches
 malt bucket branch <name> [--from commit-id]
+malt workspace status <plan>
+malt workspace fetch <plan>
+malt workspace commit <plan> [-m message]
+malt workspace push <plan>
 ```
 
 Native `malt add` and `malt rm` first read the selected Bucket's immutable
-layout, materialize with that implementation, and stage their results
+format, reject encrypted Buckets, materialize with the selected layout, and stage their results
 automatically. `resolve`, `stat`, and `cat` use that same selected layout.
 An explicit `--layout` that disagrees with the Bucket is rejected before content
 work. Without a selected Bucket, content commands default to `flat-v1` and

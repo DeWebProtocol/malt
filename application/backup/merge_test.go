@@ -82,3 +82,70 @@ func writeMergeTree(t *testing.T, root string, values map[string]string) {
 		}
 	}
 }
+
+func TestMergeForResolutionPreservesIndependentEdits(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		base, local, remote, want map[string]string
+		conflicts                 []string
+	}{
+		{
+			name:      "same file, local deletion and independent changes",
+			base:      map[string]string{"same": "base", "deleted": "base", "remote-removes": "base"},
+			local:     map[string]string{"same": "mine", "remote-removes": "base", "local-only": "new"},
+			remote:    map[string]string{"same": "theirs", "deleted": "theirs", "remote-only": "new"},
+			want:      map[string]string{"same": "mine", "local-only": "new", "remote-only": "new"},
+			conflicts: []string{"deleted", "same"},
+		},
+		{
+			name:      "local directory deletion and new remote child",
+			base:      map[string]string{"dir/old": "base"},
+			local:     map[string]string{"local-only": "new"},
+			remote:    map[string]string{"dir/old": "base", "dir/nested/new": "new", "remote-only": "new"},
+			want:      map[string]string{"local-only": "new", "remote-only": "new"},
+			conflicts: []string{"dir"},
+		},
+		{
+			name:      "remote directory deletion keeps complete local subtree",
+			base:      map[string]string{"dir/old": "base", "dir/nested/sibling": "sibling"},
+			local:     map[string]string{"dir/old": "base", "dir/nested/sibling": "sibling", "dir/nested/new": "mine"},
+			remote:    map[string]string{"remote-only": "new"},
+			want:      map[string]string{"dir/old": "base", "dir/nested/sibling": "sibling", "dir/nested/new": "mine", "remote-only": "new"},
+			conflicts: []string{"dir"},
+		},
+		{
+			name:      "local type change and modified remote child",
+			base:      map[string]string{"dir/sub/file": "base"},
+			local:     map[string]string{"dir": "replacement"},
+			remote:    map[string]string{"dir/sub/file": "remote", "remote-only": "new"},
+			want:      map[string]string{"dir": "replacement", "remote-only": "new"},
+			conflicts: []string{"dir"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			base, local, remote := filepath.Join(root, "base"), filepath.Join(root, "local"), filepath.Join(root, "remote")
+			writeMergeTree(t, base, tc.base)
+			writeMergeTree(t, local, tc.local)
+			writeMergeTree(t, remote, tc.remote)
+			destination := filepath.Join(root, "merged")
+			conflicts, err := mergePlaintextTrees(t.Context(), base, local, remote, destination)
+			if err != nil || !reflect.DeepEqual(conflicts, tc.conflicts) {
+				t.Fatalf("automatic merge conflicts=%v err=%v", conflicts, err)
+			}
+			if _, err := os.Lstat(destination); !os.IsNotExist(err) {
+				t.Fatalf("automatic merge created a partial tree: %v", err)
+			}
+			conflicts, err = mergeForResolution(t.Context(), base, local, remote, destination)
+			if err != nil || !reflect.DeepEqual(conflicts, tc.conflicts) {
+				t.Fatalf("resolution conflicts=%v err=%v", conflicts, err)
+			}
+			expected := filepath.Join(root, "expected")
+			writeMergeTree(t, expected, tc.want)
+			match, err := (&PlanService{}).sameWorkingTree(t.Context(), expected, destination)
+			if err != nil || !match {
+				t.Fatalf("unexpected resolution tree, match=%v err=%v", match, err)
+			}
+		})
+	}
+}

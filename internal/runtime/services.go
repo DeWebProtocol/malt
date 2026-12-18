@@ -18,6 +18,7 @@ import (
 	"github.com/dewebprotocol/malt-client/internal/keyring"
 	gatewayclient "github.com/dewebprotocol/malt-client/transport"
 	truststore "github.com/dewebprotocol/malt-client/trust"
+	"github.com/dewebprotocol/malt-client/unixfs"
 )
 
 // Services is the process-independent composition root for local runtime
@@ -90,6 +91,19 @@ func (s *Services) PlanStore(cfg *clientconfig.Config) (*clientbackup.PlanStore,
 	return clientbackup.OpenPlanStore(cfg.Backup.PlansPath)
 }
 
+// PinEmptyWorkspace records an empty branch checked at bind time. It
+// cannot reset a known non-empty reference or replace unpublished work.
+func PinEmptyWorkspace(cfg *clientconfig.Config, remote *gatewayclient.Client) error {
+	if cfg == nil || remote == nil {
+		return fmt.Errorf("workspace requires a configured Bucket")
+	}
+	refs, err := bucketsync.OpenRemoteBranch(cfg.Workspace.StatePath, remote, remote.SelectedBucket(), remote.SelectedBucketBranch())
+	if err != nil {
+		return err
+	}
+	return refs.AdvanceBase(bucketsync.Head{}, bucketsync.Head{})
+}
+
 func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan) (service *clientbackup.PlanService, resultErr error) {
 	if s == nil {
 		return nil, fmt.Errorf("runtime services are nil")
@@ -101,14 +115,17 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 			return nil, err
 		}
 	}
-	keys, err := keyring.Open(cfg.Backup.KeyringPath)
-	if err != nil {
-		return nil, err
-	}
 	remoteOptions, err := RequiredGatewayOptions(cfg, plan.BucketID, plan.Branch)
 	if err != nil {
 		return nil, err
 	}
+	format := gatewayclient.BucketFormat{Layout: gatewayclient.BucketLayout(plan.Layout), Encryption: gatewayclient.BucketEncryption(plan.Encryption)}
+	if format.Layout == "" {
+		// An unpinned plan has never authorized uploading plaintext.
+		format.Layout = gatewayclient.BucketLayoutFlatV1
+		format.Encryption = gatewayclient.BucketEncryptionE2EE
+	}
+	remoteOptions.ExpectedBucketFormat = &format
 	remote, err := gatewayclient.New(remoteOptions)
 	if err != nil {
 		return nil, err
@@ -123,7 +140,17 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 			resultErr = errors.Join(resultErr, blocks.Close())
 		}
 	}()
-	filesystem, err := clientbackup.NewPlanFilesystem(remote, remote, blocks, remote)
+	var keys clientbackup.KeySource
+	var filesystem clientbackup.PlanFilesystem
+	if plan.Plain() {
+		filesystem, err = clientbackup.NewPlainPlanFilesystem(plan, unixfs.LayoutKind(plan.Layout), remote, remote, blocks, remote)
+	} else {
+		keys, err = keyring.Open(cfg.Backup.KeyringPath)
+		if err != nil {
+			return nil, err
+		}
+		filesystem, err = clientbackup.NewPlanFilesystem(remote, remote, blocks, remote)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -164,6 +191,7 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 		statePath, statePath+".lock", operationLock,
 		operationLock+".sync-transaction.json", operationLock+".restore-transaction.json",
 		operationLock+".conflicts", operationLock+".encrypted-snapshots",
+		operationLock+".index", operationLock+".outbox",
 	)
 	service, resultErr = clientbackup.NewPlanServiceWithRelease(clientbackup.PlanServiceOptions{
 		Plan: plan, LockPath: operationLock, Keys: keys, Sync: syncer,

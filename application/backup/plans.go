@@ -35,6 +35,8 @@ type Schedule struct {
 // Plan is one complete backup and restore history on a writable Bucket branch.
 // Bindings within a Plan are published together and restored together.
 type Plan struct {
+	Layout     string        `json:"layout,omitempty"`
+	Encryption string        `json:"encryption,omitempty"`
 	ID         string        `json:"id"`
 	Name       string        `json:"name"`
 	BucketID   string        `json:"bucket_id"`
@@ -182,6 +184,8 @@ func (s *PlanStore) FindTarget(bucketID, branch string) (Plan, bool, error) {
 }
 
 type BindRequest struct {
+	Layout      string
+	Encryption  string
 	PlanName    string
 	BucketID    string
 	BucketName  string
@@ -256,6 +260,9 @@ func (s *PlanStore) Bind(request BindRequest) (Plan, Binding, error) {
 				}
 			}
 		}
+		if found && (plan.Layout != request.Layout || plan.Encryption != request.Encryption) {
+			return fmt.Errorf("binding format differs from existing Bucket plan")
+		}
 		if found && len(plan.Bindings) > 0 && !request.Merge {
 			return fmt.Errorf("Bucket %s branch %s already has bindings; choose another branch or explicitly merge", request.BucketID, branch)
 		}
@@ -276,6 +283,7 @@ func (s *PlanStore) Bind(request BindRequest) (Plan, Binding, error) {
 			}
 			plan = Plan{
 				ID: id, Name: name, BucketID: request.BucketID, BucketName: request.BucketName,
+				Layout: request.Layout, Encryption: request.Encryption,
 				Branch: branch, Enabled: true, CreatedAt: now,
 			}
 		}
@@ -298,6 +306,9 @@ func (s *PlanStore) Bind(request BindRequest) (Plan, Binding, error) {
 		plan.Bindings = append(plan.Bindings, binding)
 		sort.Slice(plan.Bindings, func(i, j int) bool { return plan.Bindings[i].Name < plan.Bindings[j].Name })
 		plan.UpdatedAt = now
+		if err := validatePlan(plan); err != nil {
+			return err
+		}
 		value.Plans[plan.ID] = plan
 		result = clonePlan(plan)
 		return nil
@@ -511,7 +522,21 @@ func (s *PlanStore) write(value planFile) error {
 	return durablefile.SyncParent(s.path)
 }
 
+// Plain reports whether this is an ordinary UnixFS Bucket. A plan without
+// a pinned layout may never authorize transmission of plaintext.
+func (p Plan) Plain() bool { return p.Layout != "" && p.Encryption == "" }
+
 func validatePlan(plan Plan) error {
+	if plan.Layout != "" && plan.Layout != "flat-v1" && plan.Layout != "rooted-v1" {
+		return fmt.Errorf("unknown Bucket layout %q", plan.Layout)
+	}
+	if plan.Encryption != "" && plan.Encryption != "e2ee" || plan.Encryption == "e2ee" && plan.Layout == "rooted-v1" {
+		return fmt.Errorf("invalid Bucket encryption %q for layout %q", plan.Encryption, plan.Layout)
+	}
+	if plan.Plain() && len(plan.Bindings) > 1 {
+		return fmt.Errorf("a UnixFS Bucket maps its root to one working directory")
+	}
+
 	if plan.Watch && plan.Every < ScheduleTick {
 		return fmt.Errorf("watch interval must be at least %s", ScheduleTick)
 	}

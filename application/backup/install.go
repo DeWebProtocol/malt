@@ -41,18 +41,20 @@ type installTransaction struct {
 }
 
 type installTransactionEntry struct {
-	Name                 string `json:"name"`
-	Destination          string `json:"destination"`
-	Staging              string `json:"staging"`
-	Next                 string `json:"next"`
-	Rollback             string `json:"rollback"`
-	ParentPin            string `json:"parent_pin"`
-	ParentToken          string `json:"parent_token"`
-	ExpectedFingerprint  string `json:"expected_fingerprint,omitempty"`
-	OriginalFingerprint  string `json:"original_fingerprint,omitempty"`
-	InstalledFingerprint string `json:"installed_fingerprint"`
-	HadCurrent           bool   `json:"had_current"`
-	Phase                string `json:"phase"`
+	Plain                bool           `json:"-"` // affects planning only, never replay
+	Name                 string         `json:"name"`
+	Destination          string         `json:"destination"`
+	Staging              string         `json:"staging"`
+	Next                 string         `json:"next"`
+	Rollback             string         `json:"rollback"`
+	ParentPin            string         `json:"parent_pin"`
+	ParentToken          string         `json:"parent_token"`
+	ExpectedFingerprint  string         `json:"expected_fingerprint,omitempty"`
+	OriginalFingerprint  string         `json:"original_fingerprint,omitempty"`
+	InstalledFingerprint string         `json:"installed_fingerprint"`
+	HadCurrent           bool           `json:"had_current"`
+	Phase                string         `json:"phase"`
+	Checkout             *checkoutDelta `json:"checkout,omitempty"`
 }
 
 type installRoot struct {
@@ -285,20 +287,10 @@ func (i installer) installPrepared(ctx context.Context, journalPath string, entr
 		if err != nil {
 			return failBeforeJournal(fmt.Errorf("pin prepared installation %s: %w", entries[i].Name, err))
 		}
-		if entries[i].HadCurrent {
-			fingerprint, err := plaintextContentFingerprintRoot(ctx, parent.root, parent.destination)
-			if err != nil {
-				_ = parent.Close()
-				return failBeforeJournal(fmt.Errorf("fingerprint original %s: %w", entries[i].Name, err))
-			}
-			entries[i].OriginalFingerprint = fingerprint
-		}
-		fingerprint, err := plaintextContentFingerprintRoot(ctx, parent.root, parent.next)
-		if err != nil {
+		if err := parent.planCheckout(ctx, &entries[i]); err != nil {
 			_ = parent.Close()
-			return failBeforeJournal(fmt.Errorf("fingerprint prepared %s: %w", entries[i].Name, err))
+			return failBeforeJournal(fmt.Errorf("plan checkout of %s: %w", entries[i].Name, err))
 		}
-		entries[i].InstalledFingerprint = fingerprint
 		if err := syncInstallTree(parent.root, parent.staging); err != nil {
 			_ = parent.Close()
 			return failBeforeJournal(fmt.Errorf("persist prepared %s: %w", entries[i].Name, err))
@@ -360,6 +352,13 @@ func (i installer) installPrepared(ctx context.Context, journalPath string, entr
 				_ = parent.Close()
 				return fail(fmt.Errorf("binding destination changed during installation: %s", entry.Destination))
 			}
+			if entry.Checkout != nil {
+				err := parent.applyCheckout(ctx, *entry)
+				if err := errors.Join(err, parent.Close()); err != nil {
+					return fail(fmt.Errorf("checkout %s: %w", entry.Name, err))
+				}
+				continue
+			}
 			if err := parent.root.Rename(parent.destination, parent.rollback); err != nil {
 				_ = parent.Close()
 				return fail(fmt.Errorf("preserve %s before installation: %w", entry.Name, err))
@@ -367,6 +366,11 @@ func (i installer) installPrepared(ctx context.Context, journalPath string, entr
 			if err := syncRoot(parent.root); err != nil {
 				_ = parent.Close()
 				return fail(fmt.Errorf("persist preserved %s: %w", entry.Name, err))
+			}
+			previous, err := plaintextContentFingerprintRoot(ctx, parent.root, parent.rollback)
+			if err != nil || previous != entry.OriginalFingerprint {
+				_ = parent.Close()
+				return fail(errors.Join(fmt.Errorf("%s changed during replacement", entry.Name), err))
 			}
 			entry.Phase = installPhasePreserved
 			if err := writeInstallTransaction(journalPath, transaction); err != nil {
@@ -427,6 +431,16 @@ func (i installer) recoverInstallTransaction(journalPath string) error {
 		if err != nil {
 			return fmt.Errorf("pin recovery parent for %s: %w", entry.Name, err)
 		}
+		if entry.Checkout != nil {
+			quarantine, err := parent.rollbackCheckout(entry)
+			if err := errors.Join(err, parent.Close()); err != nil {
+				return fmt.Errorf("recover checkout of %s: %w", entry.Name, err)
+			}
+			if quarantine {
+				quarantined = append(quarantined, entry.Staging+"-recovery")
+			}
+			continue
+		}
 		destinationExists, err := pathExistsRoot(parent.root, parent.destination)
 		if err != nil {
 			_ = parent.Close()
@@ -448,9 +462,10 @@ func (i installer) recoverInstallTransaction(journalPath string) error {
 			_ = parent.Close()
 			return err
 		}
+		changed := quarantineExists && parent.quarantineChanged(entry)
 		if entry.HadCurrent {
 			if rollbackExists {
-				if quarantineExists {
+				if changed {
 					quarantined = append(quarantined, quarantinePath)
 				}
 				if destinationExists {
@@ -481,7 +496,7 @@ func (i installer) recoverInstallTransaction(journalPath string) error {
 					return err
 				}
 				if fingerprint == entry.OriginalFingerprint {
-					if quarantineExists {
+					if changed {
 						quarantined = append(quarantined, quarantinePath)
 					}
 					_ = parent.Close()
@@ -512,7 +527,7 @@ func (i installer) recoverInstallTransaction(journalPath string) error {
 			if quarantine != "" {
 				quarantined = append(quarantined, quarantine)
 			}
-		} else if quarantineExists {
+		} else if changed {
 			quarantined = append(quarantined, quarantinePath)
 		}
 		_ = parent.Close()
@@ -534,16 +549,6 @@ func (i installer) recoverInstallTransaction(journalPath string) error {
 }
 
 func preserveChangedInstallation(entry installTransactionEntry, quarantinePath string, parent *installRoot) (string, error) {
-	fingerprint, err := plaintextContentFingerprintRoot(context.Background(), parent.root, parent.destination)
-	if err != nil {
-		return "", err
-	}
-	if fingerprint == entry.InstalledFingerprint {
-		if err := parent.root.RemoveAll(parent.destination); err != nil {
-			return "", fmt.Errorf("remove interrupted installation %s: %w", entry.Name, err)
-		}
-		return "", syncRoot(parent.root)
-	}
 	if _, err := parent.root.Lstat(parent.quarantine); err == nil {
 		return "", fmt.Errorf("recovery quarantine already exists for %s: %s", entry.Name, quarantinePath)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -555,7 +560,17 @@ func preserveChangedInstallation(entry installTransactionEntry, quarantinePath s
 	if err := syncRoot(parent.root); err != nil {
 		return "", err
 	}
-	return quarantinePath, nil
+	// An editor may still own a writable handle to this tree. Keep the
+	// actual displaced objects even if the current bytes match the snapshot.
+	if parent.quarantineChanged(entry) {
+		return quarantinePath, nil
+	}
+	return "", nil
+}
+
+func (parent *installRoot) quarantineChanged(entry installTransactionEntry) bool {
+	fingerprint, err := plaintextContentFingerprintRoot(context.Background(), parent.root, parent.quarantine)
+	return err != nil || fingerprint != entry.InstalledFingerprint
 }
 
 type RecoveryQuarantineError struct {
@@ -592,6 +607,14 @@ func validateInstallTransaction(transaction installTransaction) error {
 		if entry.InstalledFingerprint == "" || (entry.HadCurrent && entry.OriginalFingerprint == "") ||
 			(!entry.HadCurrent && entry.OriginalFingerprint != "") {
 			return fmt.Errorf("filesystem installation entry %q lacks recovery fingerprints", entry.Name)
+		}
+		if entry.Checkout != nil {
+			if !entry.HadCurrent || !strings.HasPrefix(filepath.Base(entry.Staging), ".malt-sync-") {
+				return fmt.Errorf("invalid checkout target for %s", entry.Name)
+			}
+			if err := entry.Checkout.validate(); err != nil {
+				return err
+			}
 		}
 		if _, ok := destinations[entry.Destination]; ok {
 			return fmt.Errorf("duplicate filesystem installation destination")
@@ -669,12 +692,12 @@ func finalizeCommittedInstall(journalPath string, transaction installTransaction
 			return fmt.Errorf("pin committed installation parent for %s: %w", entry.Name, err)
 		}
 		info, err := parent.root.Lstat(parent.destination)
-		closeErr := parent.Close()
-		if err != nil || closeErr != nil {
-			return fmt.Errorf("committed installation destination is unavailable: %s: %w", entry.Destination, errors.Join(err, closeErr))
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			_ = parent.Close()
 			return fmt.Errorf("committed installation destination is unavailable: %s", entry.Destination)
+		}
+		if err := errors.Join(parent.retainPrevious(), parent.Close()); err != nil {
+			return fmt.Errorf("retain previous files for %s: %w", entry.Name, err)
 		}
 	}
 	if err := removeInstallStaging(transaction.Entries); err != nil {

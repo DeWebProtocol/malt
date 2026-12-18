@@ -32,10 +32,13 @@ type Sync interface {
 	Stage(cid.Cid, bucketsync.Head, cid.Cid, string) (bucketsync.Stash, error)
 	RestorePending(bucketsync.Stash) (bucketsync.Stash, error)
 	Push(context.Context, cid.Cid, cid.Cid, string) (bucketsync.PushOutcome, error)
-	ResolveBranched(stashID, candidateRoot string) (bucketsync.Workspace, error)
+	ResolveBranched(stashID, candidateRoot string, expected bucketsync.Head) (bucketsync.Workspace, error)
 }
 
 type Result struct {
+	IndexID             string            `json:"index_id,omitempty"`
+	LocalCommit         string            `json:"local_commit,omitempty"`
+	Pending             bool              `json:"pending,omitempty"`
 	PlanID              string            `json:"plan_id,omitempty"`
 	PlanName            string            `json:"plan_name,omitempty"`
 	Branch              string            `json:"branch,omitempty"`

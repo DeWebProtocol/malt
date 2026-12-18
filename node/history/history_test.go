@@ -48,7 +48,7 @@ func (r *fakeRoots) MaterializeHead(_ context.Context, name string, revision uin
 
 func openHistory(t *testing.T, kv kvstore.KVStore, roots *fakeRoots) *Store {
 	t.Helper()
-	h, err := Open(t.Context(), kv, roots, "bkt_home", "self", "flat-v1")
+	h, err := Open(t.Context(), kv, roots, "bkt_home", "self", "flat-v1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestRecoverPublicationAfterInstallFailure(t *testing.T) {
 	defer db.Close()
 	roots := new(fakeRoots)
 	for _, id := range [][3]string{{"other", "self", "flat-v1"}, {"bkt_home", "someone", "flat-v1"}, {"bkt_home", "self", "rooted-v1"}} {
-		if _, err := Open(ctx, db, roots, id[0], id[1], id[2]); !errors.Is(err, ErrConflict) {
+		if _, err := Open(ctx, db, roots, id[0], id[1], id[2], ""); !errors.Is(err, ErrConflict) {
 			t.Fatalf("wrong identity accepted: %v", err)
 		}
 	}
@@ -249,11 +249,11 @@ func TestRejectUnknownLayoutAndIncompleteIdentity(t *testing.T) {
 	kv := memory.New()
 	roots := new(fakeRoots)
 	for _, layout := range []string{"", "unknown"} {
-		if _, err := Open(ctx, kv, roots, "bkt_home", "self", layout); !errors.Is(err, ErrInvalid) {
+		if _, err := Open(ctx, kv, roots, "bkt_home", "self", layout, ""); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("accepted layout %q: %v", layout, err)
 		}
 	}
-	h, err := Open(ctx, kv, roots, "bkt_home", "self", "rooted-v1")
+	h, err := Open(ctx, kv, roots, "bkt_home", "self", "rooted-v1", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,8 +264,40 @@ func TestRejectUnknownLayoutAndIncompleteIdentity(t *testing.T) {
 		if err := kv.Delete(ctx, []byte(key)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := Open(ctx, kv, roots, "bkt_home", "self", "rooted-v1"); err == nil {
+		if _, err := Open(ctx, kv, roots, "bkt_home", "self", "rooted-v1", ""); err == nil {
 			t.Fatalf("accepted existing history without %s", key)
 		}
+	}
+}
+
+func TestEncryptionIsPartOfStoredBucketIdentity(t *testing.T) {
+	ctx := t.Context()
+	kv := memory.New()
+	defer kv.Close()
+	open := func(layout, encryption string) error {
+		_, err := Open(ctx, kv, new(fakeRoots), "bkt_home", "self", layout, encryption)
+		return err
+	}
+	if !errors.Is(open("rooted-v1", "e2ee"), ErrInvalid) || !errors.Is(open("flat-v1", "unknown"), ErrInvalid) {
+		t.Fatal("invalid encryption format accepted")
+	}
+	for range 2 {
+		if err := open("flat-v1", "e2ee"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := open("flat-v1", ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("encrypted Bucket reopened as ordinary UnixFS: %v", err)
+	}
+	batch := kv.Batch()
+	defer batch.Cancel()
+	if err := put(batch, identityKey, identity{Bucket: "bkt_home", Owner: "self", Layout: "flat-v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := open("flat-v1", ""); !errors.Is(err, ErrConflict) {
+		t.Fatalf("missing encryption marker silently defaulted to plaintext: %v", err)
 	}
 }

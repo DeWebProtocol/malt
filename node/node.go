@@ -19,10 +19,11 @@ import (
 // A nil Blobs selects embedded CAS. Components are borrowed: callers must
 // keep them open until all operations stop, then close their own stores.
 type Config struct {
-	KV       kvstore.KVStore
-	Blobs    backend.BlobStore
-	BucketID string
-	Layout   string
+	KV         kvstore.KVStore
+	Blobs      backend.BlobStore
+	BucketID   string
+	Layout     string
+	Encryption string
 }
 
 // Node is the in-process single-owner composition. It never opens a network
@@ -30,13 +31,14 @@ type Config struct {
 // Authentication and NewCAS with its own scoped, authorized stores.
 type Node struct {
 	Authentication
-	CAS            *CAS
-	History        *history.Store
-	bucket, layout string
+	CAS                        *CAS
+	History                    *history.Store
+	bucket, layout, encryption string
 }
 
-func (n *Node) BucketID() string { return n.bucket }
-func (n *Node) Layout() string   { return n.layout }
+func (n *Node) BucketID() string   { return n.bucket }
+func (n *Node) Layout() string     { return n.layout }
+func (n *Node) Encryption() string { return n.encryption }
 
 // MaterializeAuthentication requires the same payload availability for single
 // updates as for batches. Other hosts can supply their own admission policy.
@@ -79,6 +81,9 @@ func Open(ctx context.Context, cfg Config) (*Node, error) {
 	if cfg.KV == nil || cfg.BucketID == "" || (cfg.Layout != "flat-v1" && cfg.Layout != "rooted-v1") {
 		return nil, errors.New("a store, Bucket ID and supported layout are required")
 	}
+	if cfg.Encryption != "" && (cfg.Encryption != "e2ee" || cfg.Layout != "flat-v1") {
+		return nil, errors.New("Bucket encryption must be omitted or e2ee with flat-v1")
+	}
 	k, err := kzg.NewScheme()
 	if err != nil {
 		return nil, err
@@ -98,9 +103,9 @@ func Open(ctx context.Context, cfg Config) (*Node, error) {
 		blobs = native
 	}
 	local := publication{native, blobs}
-	refs, err := history.Open(ctx, cfg.KV, local, cfg.BucketID, "self", cfg.Layout)
+	refs, err := history.Open(ctx, cfg.KV, local, cfg.BucketID, "self", cfg.Layout, cfg.Encryption)
 	if err != nil {
 		return nil, err
 	}
-	return &Node{Authentication: Authentication{Native: native, Payloads: local}, CAS: NewCAS(local), History: refs, bucket: cfg.BucketID, layout: cfg.Layout}, nil
+	return &Node{Authentication: Authentication{Native: native, Payloads: local}, CAS: NewCAS(local), History: refs, bucket: cfg.BucketID, layout: cfg.Layout, encryption: cfg.Encryption}, nil
 }

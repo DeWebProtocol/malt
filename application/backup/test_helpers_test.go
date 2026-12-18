@@ -143,7 +143,7 @@ func (s *fakeSync) Push(_ context.Context, candidate cid.Cid, _ cid.Cid, _ strin
 	return bucketsync.PushOutcome{Workspace: s.workspace}, nil
 }
 
-func (s *fakeSync) ResolveBranched(stashID, candidateRoot string) (bucketsync.Workspace, error) {
+func (s *fakeSync) ResolveBranched(stashID, candidateRoot string, expected bucketsync.Head) (bucketsync.Workspace, error) {
 	s.record("resolve-branched")
 	for i, stash := range s.workspace.Stashes {
 		if stash.ID == stashID && stash.CandidateRoot == candidateRoot && stash.Status == "branched" {

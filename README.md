@@ -240,89 +240,92 @@ the Bucket metadata and remains fixed for the stored dataset/branch state.
 The whole-file staging limit defaults to 256 MiB and is configurable with
 `filesystem.max_staged_file_bytes`.
 
-## Encrypted backup and restore
+## Local workspaces, backups and restore
 
-A backup plan is one complete Bucket branch restore unit. Bind a local
-directory by Bucket name or ID; a second binding on the same branch requires
-the explicit `--merge` choice, while another branch creates an independent
-plan:
+A plan maps a local working tree to a single Bucket branch. A new Bucket
+uses ordinary Flat UnixFS by default. Choose Rooted UnixFS or opt into
+end-to-end encryption when creating the Bucket. Client and service pin
+the format so missing keys cannot silently turn encryption off.
 
 ```bash
+./bin/malt bucket create documents
+./bin/malt bucket create projects --layout rooted-v1
+./bin/malt bucket create private --encryption e2ee
 ./bin/malt backup bind ~/Documents --bucket documents
-./bin/malt backup bind ~/Pictures --bucket documents --branch photos --create-branch
-./bin/malt backup bind ~/Projects --bucket documents --merge
+./bin/malt backup bind ~/Private --bucket private
 ./bin/malt backup list
-./bin/malt daemon start
-./bin/malt backup
-./bin/malt backup documents
-./bin/malt sync
 ```
 
-`malt backup` first recovers the selected Plan's stale ciphertext snapshot
-spool under its operation lock, rejects pending/conflicted workspace state,
-then prepares every changed binding in that Plan-exclusive owner-local CAS
-before publishing any bytes. Snapshot cleanup failures are returned to the
-caller rather than hidden. It writes the directory directly as
-the runtime-owned `malt.encrypted-unixfs/v1` application profile: directories
-and files are MALT Prefix Roots, directory listings are encrypted manifests, Map keys
-are stable opaque tokens, and file ciphertext is stored as a raw block or a
-MALT Positional Root of independently authenticated chunks. There is no tar/gzip archive.
-Every Prefix/Positional Root is computed locally with MALT Core; the Gateway must return
-the exact same block CIDs and graph Roots before the candidate can be staged.
-Unchanged bindings are reused only from a locally accepted, fully verified
-base dataset.
-The root manifest omits child targets, so changes to different bindings remain
-independently mergeable; concurrent changes to the same binding produce a
-preserved conflict branch and an actionable error. One failed plan does not
-prevent other selected plans from completing.
+An ordinary Bucket exposes one bound directory at its root, including
+loose files and empty directories. The client does not require a backup
+keyring for this format. Its files and paths are visible to the service.
+An encrypted Bucket uses Flat and the desktop encrypted filesystem
+profile. To bind another directory to that plan use `malt backup bind
+~/Pictures --bucket private --merge`. For a separate working tree select
+a different writable branch. New bindings cannot initialize a workspace
+over an existing remote tree. Restore it to a separate directory first.
 
-`malt sync` first performs that same local snapshot and push workflow, then
-pulls the final latest branch and atomically installs every binding in the
-plan. A fast-forward or Gateway merge still requires exact local acceptance of
-the observed final root. In an interactive CLI, `sync` displays the exact CID
-and asks before accepting the already recorded observation; the daemon records
-the observation without accepting it and
-returns an actionable conflict.
+### Inspect, stage and publish
 
-When the Gateway preserves a same-binding conflict, interactive `sync` asks
-whether to attempt a conservative plaintext three-way merge. Independent files
-and one-sided changes merge automatically. Concurrent edits to the same path
-produce an owner-only conflict workspace with complete `base`, `local`,
-`remote`, and editable `merged` trees for each binding. The workspace is
-separate from every binding, so filenames and suffixes are never rewritten:
+```bash
+./bin/malt workspace status documents
+./bin/malt workspace fetch documents
+./bin/malt workspace commit documents -m "Update notes"
+./bin/malt workspace push documents
+```
+
+The local index compares file contents against the last committed or
+installed snapshot. Fetch records the remote branch tip without touching
+the working tree. Commit freezes a local signed snapshot. Push publishes
+that exact snapshot even if files have since changed. An initialized
+workspace can commit offline after its first online publication. This
+version retains one pending commit per plan. Push it before staging more
+work. A confirmed publication can still require local Root acceptance.
+
+### Automatic operation
+
+```bash
+./bin/malt daemon start
+./bin/malt backup documents
+./bin/malt sync documents
+./bin/malt backup schedule set documents --watch --every 30s
+```
+
+Backup publishes local updates only. Sync also observes the remote Head
+and checks out an accepted version. Unchanged files stay in place.
+Checkout of an existing tree requires a volume with hard links. Changed
+originals remain beside the binding under `.malt-previous-*/previous/`.
+These local recovery files contain plaintext. Review them and close any
+editors using old file handles before removing them.
+
+An automatic checkout never accepts a Root. The interactive CLI can ask
+for confirmation. Independent edits on a preserved branch can be
+reconciled by a three-way merge once the remote Root is accepted.
+Overlapping changes leave private `base`, `local`, `remote` and editable
+`merged` directories outside the working tree.
 
 ```bash
 ./bin/malt conflict list
-# edit the reported .../<binding-id>/merged trees
+# Edit the reported merged trees before choosing manual resolution.
 ./bin/malt conflict resolve documents --manual
-# or choose --keep-local / --keep-remote
-```
-
-There is no unverified `bucket/path` restore selector. `malt restore <plan>
-<destination>` restores the entire branch plan under its encrypted manifest
-path names. On a new device, the verified and decrypted dataset manifest can
-reconstruct the Plan without a local plan record:
-
-```bash
+# Alternatively select --keep-local or --keep-remote.
 ./bin/malt restore documents ./restored-documents
-./bin/malt restore --bucket documents --branch main ./restored-documents
+./bin/malt restore --bucket documents --branch main ./new-device
 ```
 
-Original file and directory names, binding display names, and Plan display name
-exist only inside encrypted manifests. Given a plaintext path, an authorized
-runtime or browser decrypts its parent manifest, derives the next opaque token,
-and resolves that exact token under the locally selected root. The Gateway
-necessarily sees the account and Bucket display name, Bucket ID, selected
-branch, ACL and membership metadata, reserved `@payload`/`@content` bindings,
-opaque tokens, ciphertext sizes, timing, and access patterns. It cannot recover
-plaintext names or file bytes without the local keyring.
+A branch-only restore of an ordinary Bucket creates a `workspace` directory
+inside the destination. Encrypted restores reconstruct the binding names
+from the verified manifest. See [Workspace synchronization](docs/sync-watch.md)
+for the trust, conflict and recovery workflow.
 
-The encrypted filesystem profile preserves regular files, directories,
-permission bits, modification times, and safe relative symlinks. It does not yet preserve
-xattrs, ACLs, hard-link identity, sparse-file layout, or device nodes.
+### Encrypted Bucket format
 
-This encryption profile applies to `malt backup`; the general-purpose
-`malt add` command retains its existing plaintext UnixFS semantics.
+The desktop `malt.encrypted-unixfs/v1` profile stores encrypted manifests,
+opaque path tokens and authenticated ciphertext chunks. The service sees
+the Bucket identity and name, membership, branch and commit metadata,
+reserved bindings, ciphertext sizes, timing and access patterns. Local files,
+the index and recovery copies remain readable on the device. Use appropriate
+local disk protection. The general-purpose `malt add` uses plaintext UnixFS.
 
 Every manifest and file chunk uses XChaCha20-Poly1305 with a fresh nonce and
 domain-separated associated data. Reads first verify the caller-selected MALT
@@ -351,14 +354,14 @@ push identity so a lost response is retried without encrypting another
 snapshot.
 
 By default a scheduled backup runs in one direction. For an existing bound
-encrypted plan, `malt backup schedule set documents --watch --every 30s`
+plan, `malt backup schedule set documents --watch --every 30s`
 checks both the local tree and remote branch Head. The daemon installs only
 accepted Roots and leaves conflicts for review. See [Sync watch](docs/sync-watch.md).
 
 To keep a separate local copy, run `malt backup archive <plan> <directory> --root <CID>`.
 Archives contain **plaintext** under `<directory>/<CID>/` and never overwrite
 an existing version. See [Local archives](docs/local-archives.md) for
-the Bucket and `--unixfs` forms.
+the plan and Bucket forms.
 
 The keyring keeps one random master key per epoch and derives per-Bucket keys
 in memory, so many Buckets do not require many persisted keys. Export an

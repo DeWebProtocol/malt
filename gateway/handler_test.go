@@ -44,7 +44,12 @@ func (m roundTrip) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func fixture(t *testing.T, kv kvstore.KVStore) (*transport.Client, http.Handler) {
 	t.Helper()
-	n, err := node.Open(t.Context(), node.Config{KV: kv, BucketID: "bkt_docs"})
+	return fixtureForBucket(t, kv, "")
+}
+
+func fixtureForBucket(t *testing.T, kv kvstore.KVStore, layout string) (*transport.Client, http.Handler) {
+	t.Helper()
+	n, err := node.Open(t.Context(), node.Config{KV: kv, BucketID: "bkt_docs", Layout: layout})
 	if err != nil {
 		t.Fatal(err)
 	}

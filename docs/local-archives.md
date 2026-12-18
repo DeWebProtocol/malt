@@ -14,29 +14,30 @@ the local keys for the archived version.
 
 ## Select a snapshot
 
-For an encrypted backup plan already configured on this device, specify the
-plan name or ID.
+Specify the name or ID of a backup plan configured on this device. MALT
+checks the Bucket's layout and encryption against the plan before reading.
 
 ```sh
 malt backup archive notes /backups/notes --root "$ROOT"
 ```
 
-To archive an encrypted backup from another device, select the Bucket by
+To archive a Bucket from another device, select the Bucket by
 name or ID and the branch. The branch defaults to `main`.
 
 ```sh
 malt backup archive --bucket Documents --branch work --root "$ROOT" /backups/work
 ```
 
-Both commands use the encrypted manifest's binding names at the selected
+For encrypted Buckets both commands use the manifest's binding names at the selected
 Root. They can retrieve an earlier version while its data remains available.
 The manifest must identify the chosen Bucket and branch. The first command
 also checks the plan ID.
 
-For a regular Flat or Rooted UnixFS Bucket, add `--unixfs`.
+MALT also recognizes ordinary Flat and Rooted UnixFS Buckets from their
+metadata. These do not require a local backup keyring.
 
 ```sh
-malt backup archive --bucket Photos --branch main --unixfs --root "$ROOT" /backups/photos
+malt backup archive --bucket Photos --branch main --root "$ROOT" /backups/photos
 ```
 
 Ordinary UnixFS trees do not contain an encrypted plan manifest identifying

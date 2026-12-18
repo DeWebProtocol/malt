@@ -17,7 +17,6 @@ func init() {
 
 func newArchiveCommand() *cobra.Command {
 	var bucket, branch, selected string
-	var ordinary bool
 	cmd := &cobra.Command{
 		Use:   "archive [plan] <directory>",
 		Short: "Save a verified plaintext snapshot under <directory>/<root> without updating the remote",
@@ -27,9 +26,9 @@ func newArchiveCommand() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("invalid archive Root: %w", err)
 			}
-			if bucket == "" && (len(args) != 2 || ordinary || cmd.Flags().Changed("branch")) ||
+			if bucket == "" && (len(args) != 2 || cmd.Flags().Changed("branch")) ||
 				bucket != "" && len(args) != 1 {
-				return fmt.Errorf("use archive <plan> <directory> or archive --bucket <bucket> [--branch <branch>] [--unixfs] <directory>")
+				return fmt.Errorf("use archive <plan> <directory> or archive --bucket <bucket> [--branch <branch>] <directory>")
 			}
 			services, err := configuredRuntimeServices()
 			if err != nil {
@@ -66,11 +65,12 @@ func newArchiveCommand() *cobra.Command {
 				if err != nil {
 					return err
 				}
+				plan.Layout, plan.Encryption = string(remote.Layout), string(remote.Encryption)
 			}
 			var archived string
 			destination := args[len(args)-1]
-			if ordinary {
-				archived, err = services.ArchiveUnixFS(cmd.Context(), cfg, plan.BucketID, plan.Branch, root, destination)
+			if plan.Plain() {
+				archived, err = services.ArchiveUnixFS(cmd.Context(), cfg, plan, root, destination)
 			} else {
 				service, buildErr := services.PlanService(cfg, plan)
 				if buildErr != nil {
@@ -88,7 +88,6 @@ func newArchiveCommand() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&bucket, "bucket", "", "Select a Bucket by name or ID instead of a local backup plan")
 	cmd.Flags().StringVar(&branch, "branch", "main", "Select the branch for --bucket")
-	cmd.Flags().BoolVar(&ordinary, "unixfs", false, "Archive the current ordinary Flat or Rooted UnixFS branch Head instead of an encrypted backup plan")
 	cmd.Flags().StringVar(&selected, "root", "", "Exact independently selected Root CID to archive (required)")
 	_ = cmd.MarkFlagRequired("root")
 	return cmd

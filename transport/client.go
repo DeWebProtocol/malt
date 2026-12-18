@@ -49,6 +49,9 @@ type Options struct {
 	// DeviceName is optional, untrusted display metadata for Bucket pushes.
 	DeviceName string
 	BucketID   string
+	// ExpectedBucketFormat pins an operation to the layout and encryption
+	// stored when its workspace was bound. Nil leaves the format unpinned.
+	ExpectedBucketFormat *BucketFormat
 	// BucketBranch selects the writable Bucket ref used by head and push
 	// operations. Empty means main. The optional heads/ namespace is retained
 	// when the logical branch name itself starts with heads/.
@@ -87,6 +90,7 @@ type Client struct {
 	deviceAuthorizer      DeviceAuthorizer
 	deviceName            string
 	bucketID              string
+	formatGuard           *bucketFormatGuard
 	bucketBranch          string
 	maxJSONResponseBytes  int64
 	maxBlobResponseBytes  int64
@@ -164,12 +168,26 @@ func New(opts Options) (*Client, error) {
 			return nil, err
 		}
 	}
-	return &Client{commitKey: commitKey, openCommitSigner: opts.OpenCommitSigner, deviceName: deviceName,
+	c := &Client{commitKey: commitKey, openCommitSigner: opts.OpenCommitSigner, deviceName: deviceName,
 		baseURL: baseURL, http: httpClient, operatorBearerToken: operatorToken,
 		tenantBearerToken: tenantToken, deviceAuthorizer: deviceAuthorizer,
 		bucketID: bucketID, bucketBranch: bucketBranch,
 		maxJSONResponseBytes: maxJSON, maxBlobResponseBytes: maxBlob, maxErrorResponseBytes: maxError,
-	}, nil
+	}
+	if opts.ExpectedBucketFormat != nil {
+		if bucketID == "" {
+			return nil, fmt.Errorf("expected Bucket format requires a selected Bucket")
+		}
+		if err := opts.ExpectedBucketFormat.validate(); err != nil {
+			return nil, err
+		}
+		metadata, err := c.endpoint(c.bucketRoute(""))
+		if err != nil {
+			return nil, err
+		}
+		c.formatGuard = &bucketFormatGuard{expected: *opts.ExpectedBucketFormat, metadataPath: metadata.Path}
+	}
+	return c, nil
 }
 
 // NewWithBaseURL creates a validated client with the default HTTP timeout.
@@ -480,6 +498,9 @@ func (c *Client) send(req *http.Request, tenantAuth bool) (*http.Response, error
 func (c *Client) authorizeTenant(req *http.Request) error {
 	if c == nil {
 		return fmt.Errorf("tenant authentication is not configured")
+	}
+	if err := c.formatGuard.check(c, req); err != nil {
+		return err
 	}
 	if c.deviceAuthorizer != nil {
 		return c.deviceAuthorizer.Authorize(req)

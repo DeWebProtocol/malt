@@ -34,6 +34,9 @@ func NewHandler(n *node.Node, token string) (http.Handler, error) {
 	mux := http.NewServeMux()
 	base := "/v1/buckets/" + n.BucketID()
 	bucket := map[string]string{"id": n.BucketID(), "name": n.BucketID(), "tenant_id": "self", "role": "owner", "state": "active", "created_by": "self", "layout": n.Layout()}
+	if n.Encryption() != "" {
+		bucket["encryption"] = n.Encryption()
+	}
 	mux.HandleFunc("GET /v1/me", func(w http.ResponseWriter, r *http.Request) {
 		write(w, 200, map[string]string{"tenant_id": "self", "principal_id": "self", "credential_id": "local"})
 	})

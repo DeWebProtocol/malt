@@ -64,13 +64,14 @@ type Stash struct {
 }
 
 type Workspace struct {
-	BucketID    string    `json:"bucket_id"`
-	Branch      string    `json:"branch"`
-	Initialized bool      `json:"initialized"`
-	Base        Head      `json:"base"`
-	Remote      Head      `json:"remote"`
-	Stashes     []Stash   `json:"stashes,omitempty"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	SigningAuthor string    `json:"signing_author,omitempty"`
+	BucketID      string    `json:"bucket_id"`
+	Branch        string    `json:"branch"`
+	Initialized   bool      `json:"initialized"`
+	Base          Head      `json:"base"`
+	Remote        Head      `json:"remote"`
+	Stashes       []Stash   `json:"stashes,omitempty"`
+	UpdatedAt     time.Time `json:"updated_at"`
 }
 
 type PushOutcome struct {
@@ -462,8 +463,10 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 		if err != nil {
 			return fmt.Errorf("merge pushed Bucket head: %w", err)
 		}
-		if !hasPending(current.Stashes) {
-			current.Base, err = monotonicHead(current.Base, current.Remote)
+		// An observer may have fetched a newer commit. A server merge
+		// can also contain files never installed in this working tree.
+		if !hasPending(current.Stashes) && result.Status == "fast_forward" && head.Root == stash.CandidateRoot {
+			current.Base, err = monotonicHead(current.Base, head)
 			if err != nil {
 				return fmt.Errorf("merge pushed Bucket base: %w", err)
 			}
@@ -491,7 +494,7 @@ func (s *Service) Status() (Workspace, error) {
 // preserved or explicitly resolved its local candidate. The conflict branch
 // remains on the remote executor; this only unlocks the local workspace and
 // advances its materialization base to the latest observed target head.
-func (s *Service) ResolveBranched(stashID, candidateRoot string) (Workspace, error) {
+func (s *Service) ResolveBranched(stashID, candidateRoot string, expected Head) (Workspace, error) {
 	stashID = strings.TrimSpace(stashID)
 	candidateRoot = strings.TrimSpace(candidateRoot)
 	if stashID == "" {
@@ -503,6 +506,9 @@ func (s *Service) ResolveBranched(stashID, candidateRoot string) (Workspace, err
 	var result Workspace
 	err := s.withState(true, func() error {
 		workspace := s.workspace()
+		if workspace.Remote != expected || len(workspace.Stashes) != 1 {
+			return fmt.Errorf("Bucket branch changed during conflict resolution")
+		}
 		found := false
 		for i, stash := range workspace.Stashes {
 			if stash.ID != stashID {

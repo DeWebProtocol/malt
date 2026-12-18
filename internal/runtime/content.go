@@ -38,6 +38,9 @@ func DatasetLayout(ctx context.Context, remote *transport.Client, requested stri
 	if err != nil {
 		return "", err
 	}
+	if bucket.Encryption != "" {
+		return "", fmt.Errorf("Bucket %q requires end-to-end encryption; use a bound backup plan", bucket.ID)
+	}
 	layout, err := unixfs.ParseLayoutKind(string(bucket.Layout))
 	if err != nil {
 		return "", fmt.Errorf("decode selected Bucket layout: %w", err)

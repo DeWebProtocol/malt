@@ -31,10 +31,10 @@ func TestEnsureBucketBranchRecognizesNestedHeadsName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureBucketBranch(t.Context(), client, "heads/heads/topic", true); err != nil {
+	if err := ensureBucketBranch(t.Context(), client, "heads/heads/topic", true, false); err != nil {
 		t.Fatalf("existing nested branch was not recognized: %v", err)
 	}
-	if err := ensureBucketBranch(t.Context(), client, "topic", false); err == nil {
+	if err := ensureBucketBranch(t.Context(), client, "topic", false, false); err == nil {
 		t.Fatal("nested branch was mistaken for its sibling")
 	}
 }

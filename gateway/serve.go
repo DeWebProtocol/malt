@@ -18,7 +18,7 @@ import (
 // Config is deliberately separate from client credentials and the private
 // daemon socket. The listener never grants filesystem or trust-store access.
 type Config struct {
-	Data, BucketID, Layout, Listen, TokenFile string
+	Data, BucketID, Layout, Encryption, Listen, TokenFile string
 }
 
 // Serve runs an explicitly enabled loopback listener. A reverse proxy can
@@ -53,7 +53,7 @@ func Serve(ctx context.Context, cfg Config) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, store.Close()) }()
-	n, err := node.Open(ctx, node.Config{KV: store, BucketID: cfg.BucketID, Layout: cfg.Layout})
+	n, err := node.Open(ctx, node.Config{KV: store, BucketID: cfg.BucketID, Layout: cfg.Layout, Encryption: cfg.Encryption})
 	if err != nil {
 		return err
 	}

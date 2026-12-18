@@ -18,8 +18,14 @@ malt gateway serve --data "$HOME/malt-host/data" --bucket bkt_docs \
   --token-file "$HOME/malt-host/owner.token" --layout flat-v1
 ```
 
-Use `rooted-v1` for a hierarchical Bucket. The default is `flat-v1`.
-Reopen the same directory with the same Bucket ID and layout. On Windows,
+The default is ordinary, unencrypted `flat-v1` UnixFS. Use `--layout rooted-v1`
+for a hierarchical UnixFS Bucket. For end-to-end encrypted backups, add
+`--encryption e2ee` to the server command and keep `flat-v1`. The client
+encrypts data with its local backup keys. The server advertises the format
+and does not hold those keys or inspect the contents of opaque blocks.
+
+The first launch pins the Bucket ID, layout and encryption mode in the
+data directory. Supply the same settings on every restart. On Windows,
 restrict both the token file and data directory to the service account with
 filesystem permissions. The token file must contain 32 to 4096 printable
 ASCII characters without spaces, with an optional final line ending.
@@ -48,7 +54,8 @@ token contents and keep the config private.
 
 For a remote client use the HTTPS URL of the proxy. Restart a running client
 daemon after changing its configuration. Run `malt bucket list` and check
-that the returned name and layout match the server. The configured Bucket
+that the returned name, layout and encryption match the server. An omitted
+`encryption` field means ordinary UnixFS. The configured Bucket
 already exists. This service has no web login or account creation flow.
 
 Every holder of the token has full owner access to the Bucket. Each client
@@ -71,9 +78,36 @@ client encryption keys and recovery bundles separately. A copy of the node
 database alone cannot decrypt encrypted backups. See [Sync watch](sync-watch.md)
 and [Local archives](local-archives.md) for client-side operations.
 
+## Replacing a store without an encryption marker
+
+Older self-hosted stores do not record whether the files are encrypted.
+The new server refuses to guess. Supplying a different flag cannot convert
+or unlock that directory.
+
+1. Pause all clients and stop the old server. Keep a complete copy of the
+   data directory, the matching binaries and any external blob storage.
+   Preserve the client keyring or recovery bundle separately.
+2. Start the matching old server on a private copy. With the matching old
+   client, export each needed branch to a **separate, private directory**.
+   For an encrypted backup use the original keys and verified Root, for
+   example `malt backup archive <plan> <directory> --root <CID>`. For an
+   ordinary UnixFS tree the older CLI requires
+   `malt backup archive --bucket <id> --branch <branch> --unixfs --root <CID> <directory>`.
+   Check the resulting plaintext against the expected files. Preserve any
+   unsynced working copies separately.
+3. Stop the old server. Initialize the new server with a fresh data
+   directory and a distinct Bucket ID. Select `--encryption e2ee` for an
+   encrypted source. Check the new format with `malt bucket list` before
+   binding the verified directories. For a multi-binding encrypted plan,
+   bind each exported directory by name, using `--merge` for subsequent
+   bindings. For ordinary UnixFS, bind the exported Root directory itself.
+4. Publish to the new Bucket and test a restore to another directory before
+   resuming scheduled writes. This creates new history. Keep the original
+   store and keys for earlier commits, receipts and branch history.
+
 ## Embedding
 
-`node.Open` accepts an exclusively held KV store, Bucket ID, layout and
+`node.Open` accepts an exclusively held KV store, Bucket ID, layout, encryption and
 optional immutable blob store. A caller using a separate blob store must
 preserve it with the KV store. `gateway.NewHandler` supplies the same
 owner-token HTTP interface. Drain all requests before closing the stores.

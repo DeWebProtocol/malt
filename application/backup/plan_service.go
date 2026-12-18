@@ -34,10 +34,9 @@ type PlanServiceOptions struct {
 	RestoreProtected []string
 }
 
-// PlanService publishes and synchronizes one Bucket branch. Different
-// bindings occupy different opaque MALT Map tokens, allowing the Gateway to
-// merge independent binding updates without learning their path names while
-// same-binding changes conflict.
+// PlanService publishes and synchronizes one Bucket branch. Plain UnixFS
+// maps one directory to its root. An encrypted plan maps bindings to
+// opaque tokens and keeps their path names in an encrypted manifest.
 type PlanService struct {
 	mu               sync.Mutex
 	plan             Plan
@@ -69,8 +68,12 @@ func newPlanService(opts PlanServiceOptions, release func() error) (*PlanService
 	if opts.LockPath == "" {
 		return nil, fmt.Errorf("backup plan lock is required")
 	}
-	if opts.Keys == nil || opts.Sync == nil || opts.Filesystem == nil || opts.History == nil || opts.Roots == nil {
-		return nil, fmt.Errorf("backup plan keys, synchronization, encrypted filesystem, history, and trusted-root policy are required")
+	layout, plain := opts.Filesystem.(interface{ UnixFSLayout() string })
+	if plain != opts.Plan.Plain() || (plain && layout.UnixFSLayout() != opts.Plan.Layout) {
+		return nil, fmt.Errorf("filesystem does not match Bucket encryption and layout")
+	}
+	if (!opts.Plan.Plain() && opts.Keys == nil) || opts.Sync == nil || opts.Filesystem == nil || opts.History == nil || opts.Roots == nil {
+		return nil, fmt.Errorf("backup plan requires synchronization, a filesystem, history, trusted-root policy and keys for encrypted Buckets")
 	}
 	return &PlanService{
 		plan: clonePlan(opts.Plan), lockPath: opts.LockPath,
