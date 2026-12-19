@@ -40,6 +40,7 @@ type Result struct {
 	IndexID             string            `json:"index_id,omitempty"`
 	LocalCommit         string            `json:"local_commit,omitempty"`
 	Pending             bool              `json:"pending,omitempty"`
+	CheckoutPending     bool              `json:"checkout_pending,omitempty"`
 	PlanID              string            `json:"plan_id,omitempty"`
 	PlanName            string            `json:"plan_name,omitempty"`
 	Branch              string            `json:"branch,omitempty"`

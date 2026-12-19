@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dewebprotocol/malt-client/internal/filelock"
+	"github.com/dewebprotocol/malt-client/policy"
 	"github.com/dewebprotocol/malt-client/workspace"
 	cid "github.com/ipfs/go-cid"
 )
@@ -24,6 +25,9 @@ type PlanRootPolicy interface {
 }
 
 type PlanServiceOptions struct {
+	// CheckPolicy rechecks the configuration after waiting for the plan lock.
+	CheckPolicy      func(policy.Profile) error
+	Policies         policy.Catalog
 	Ignore           *workspace.IgnoreConfig
 	Watch            workspace.WatchConfig
 	Plan             Plan
@@ -41,6 +45,8 @@ type PlanServiceOptions struct {
 // maps one directory to its root. An encrypted plan maps bindings to
 // opaque tokens and keeps their path names in an encrypted manifest.
 type PlanService struct {
+	checkPolicy      func(policy.Profile) error
+	policy           policy.Profile
 	ignore           *workspace.IgnoreConfig
 	watch            workspace.WatchConfig
 	mu               sync.Mutex
@@ -80,6 +86,15 @@ func newPlanService(opts PlanServiceOptions, release func() error) (*PlanService
 	if (!opts.Plan.Plain() && opts.Keys == nil) || opts.Sync == nil || opts.Filesystem == nil || opts.History == nil || opts.Roots == nil {
 		return nil, fmt.Errorf("backup plan requires synchronization, a filesystem, history, trusted-root policy and keys for encrypted Buckets")
 	}
+	profile, err := opts.Plan.ResolvePolicy(opts.Policies)
+	if err != nil {
+		return nil, err
+	}
+	if profile.Debounce != "" {
+		opts.Watch.Debounce = profile.Debounce
+	} else {
+		profile.Debounce = opts.Watch.Debounce
+	}
 	if err := opts.Watch.Validate(); err != nil {
 		return nil, err
 	}
@@ -91,7 +106,7 @@ func newPlanService(opts PlanServiceOptions, release func() error) (*PlanService
 		}
 	}
 	return &PlanService{
-		ignore: opts.Ignore, watch: opts.Watch,
+		checkPolicy: opts.CheckPolicy, policy: profile, ignore: opts.Ignore, watch: opts.Watch,
 		plan: clonePlan(opts.Plan), lockPath: opts.LockPath,
 		keys: opts.Keys, sync: opts.Sync, filesystem: opts.Filesystem, history: opts.History,
 		roots:            opts.Roots,

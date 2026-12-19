@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/dewebprotocol/malt-client/bucketsync"
+	"github.com/dewebprotocol/malt-client/policy"
 	cid "github.com/ipfs/go-cid"
 )
 
@@ -28,7 +29,7 @@ func watchFixture(t *testing.T) (*PlanService, *fakeSync, *recordingPlanRootPoli
 	now := time.Now().UTC()
 	plan := Plan{ID: "plan-a", Name: "docs", BucketID: "bucket-a", Branch: "main", CreatedAt: now, UpdatedAt: now,
 		Bindings: []Binding{{ID: "bind-a", Name: "docs", Source: source, PathName: "docs", CreatedAt: now}},
-		Watch:    true, Every: 30 * time.Second, Enabled: true}
+		Profile:  "sync-drive", Every: 30 * time.Second, Enabled: true}
 	var order []string
 	remote := &fakeSync{workspace: bucketsync.Workspace{Initialized: true}, order: &order}
 	fs := newInspectingPlanFilesystem(&order)
@@ -110,7 +111,7 @@ func TestWatchUsesOriginalBaseForDirtyFilesAndNeverResolvesConflicts(t *testing.
 	}
 	*fs.order = nil
 	remote.workspace.Stashes = []bucketsync.Stash{{ID: "other", Status: "branched", Branch: "other"}}
-	if _, err := run(); !errors.Is(err, ErrBackupConflict) || !slices.Equal(*fs.order, []string{"status"}) {
+	if _, err := run(); !errors.Is(err, ErrBackupConflict) || !slices.Equal(*fs.order, []string{"status", "observe"}) {
 		t.Fatalf("branched edit was not preserved: %v, %v", err, *fs.order)
 	}
 	if _, err := s.SyncWithOptions(t.Context(), "", SyncOptions{Watch: true, MergeConflicts: true}); err == nil {
@@ -240,7 +241,7 @@ func TestWatchUsesInstalledBranchWhenTrustChangesBeforeBaseline(t *testing.T) {
 	fs.datasets[updated.String()] = &remoteTree
 	fs.snapshots["bind-a"] = "new device"
 	plan := installed.Plan
-	plan.Watch, plan.Every = true, 30*time.Second
+	plan.Profile, plan.Every = "sync-drive", 30*time.Second
 	watch, err := NewPlanService(PlanServiceOptions{Plan: plan, LockPath: filepath.Join(t.TempDir(), "plan.lock"),
 		Keys: s.keys, Sync: remote, Filesystem: fs, History: s.history, Roots: roots})
 	if err != nil {
@@ -270,7 +271,7 @@ func TestWatchScheduleRespectsReconfigurationCancellationAndBackoff(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := RunScheduledPlan(t.Context(), runner, s.history, plan, PlanState{}); err == nil || !strings.Contains(err.Error(), "offline") {
+	if _, err := RunScheduledPlan(t.Context(), runner, s.history, plan, PlanState{}, testPolicy(t, plan), policy.Event{Timer: true}); err == nil || !strings.Contains(err.Error(), "offline") {
 		t.Fatalf("watch did not surface failure: %v", err)
 	}
 	if !slices.Equal(service.calls, []string{"sync:"}) || service.merge[0] || !service.watch[0] {
@@ -286,26 +287,26 @@ func TestWatchScheduleRespectsReconfigurationCancellationAndBackoff(t *testing.T
 	}
 	for failures, want := range map[int]time.Duration{1: 30 * time.Second, 2: time.Minute, 3: 2 * time.Minute, 12: 5 * time.Minute} {
 		state.FailureCount = failures
-		if got := NextScheduledAttempt(plan, state).Sub(state.LastAttemptAt); got != want {
+		if got := NextScheduledAttempt(plan, state, testPolicy(t, plan)).Sub(state.LastAttemptAt); got != want {
 			t.Fatalf("retry %d waits %s, want %s", failures, got, want)
 		}
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if _, err := RunScheduledPlan(ctx, runner, s.history, plan, state); !errors.Is(err, context.Canceled) {
+	if _, err := RunScheduledPlan(ctx, runner, s.history, plan, state, testPolicy(t, plan), policy.Event{Timer: true}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancel = %v", err)
 	}
 	env.plans[0].Enabled = false
-	if _, err := RunScheduledPlan(t.Context(), runner, s.history, plan, state); err == nil || len(service.calls) != 1 {
+	if _, err := RunScheduledPlan(t.Context(), runner, s.history, plan, state, testPolicy(t, plan), policy.Event{Timer: true}); err == nil || len(service.calls) != 1 {
 		t.Fatal("executed a stale schedule")
 	}
-	plan.Watch = false
+	plan.Profile = "backup"
 	plan.UpdatedAt = state.LastAttemptAt.Add(time.Second)
 	env.plans[0] = plan
-	if !NextScheduledAttempt(plan, state).IsZero() {
+	if !NextScheduledAttempt(plan, state, testPolicy(t, plan)).IsZero() {
 		t.Fatal("schedule change retained old delay")
 	}
-	if _, err := RunScheduledPlan(t.Context(), runner, s.history, plan, state); err != nil || !slices.Equal(service.calls, []string{"sync:", "backup:"}) {
+	if _, err := RunScheduledPlan(t.Context(), runner, s.history, plan, state, testPolicy(t, plan), policy.Event{Timer: true}); err != nil || !slices.Equal(service.calls, []string{"sync:", "backup:"}) {
 		t.Fatalf("ordinary schedule = %#v, err=%v", service, err)
 	}
 }
@@ -321,7 +322,7 @@ func TestChangingWatchScheduleClearsPreviousFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next, err := RunScheduledPlan(t.Context(), offlineRunner{}, s.history, s.plan, states[s.plan.ID])
+	next, err := RunScheduledPlan(t.Context(), offlineRunner{}, s.history, s.plan, states[s.plan.ID], testPolicy(t, s.plan), policy.Event{Timer: true})
 	if err == nil {
 		t.Fatal("expected offline failure")
 	}
@@ -330,7 +331,7 @@ func TestChangingWatchScheduleClearsPreviousFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := states[s.plan.ID]
-	if state.FailureCount != 1 || next.Sub(state.LastAttemptAt) != s.plan.Every || !NextScheduledAttempt(s.plan, state).Equal(next) {
+	if state.FailureCount != 1 || next.Sub(state.LastAttemptAt) != s.plan.Every || !NextScheduledAttempt(s.plan, state, testPolicy(t, s.plan)).Equal(next) {
 		t.Fatalf("new schedule inherited old failures: %#v next %v", state, next)
 	}
 }
@@ -339,4 +340,67 @@ type offlineRunner struct{ PlanRunner }
 
 func (offlineRunner) SyncPlans(context.Context, PlanRequest) (*BatchResult, error) {
 	return nil, errors.New("offline")
+}
+
+func testPolicy(t *testing.T, plan Plan) policy.Profile {
+	t.Helper()
+	p, err := plan.ResolvePolicy(policy.Catalog{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestPolicySeparatesTrackingFromPublication(t *testing.T) {
+	s, _, _, _, _ := watchFixture(t)
+	plan := s.plan
+	plan.Profile = policy.Backup
+	plan.Overrides.Fetch = "subscribe"
+	profile := testPolicy(t, plan)
+	service := &batchTestService{}
+	env := &batchTestEnvironment{plans: []Plan{plan}, services: map[string]*batchTestService{plan.ID: service}}
+	runner, err := NewBatchRunner(BatchRunnerOptions{OpenEnvironment: func() (BatchEnvironment, error) { return env, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err = s.history.RecordPlanFailure(plan.ID, now, errors.New("local failure")); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := s.history.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := snapshot[plan.ID]
+	for _, e := range []policy.Event{{Remote: true}, {TrackingOnly: true, Timer: true}} {
+		next, err := RunScheduledPlan(t.Context(), runner, s.history, plan, state, profile, e)
+		if err != nil || !next.Equal(NextScheduledAttempt(plan, state, profile)) {
+			t.Fatalf("%v %v", next, err)
+		}
+	}
+	snapshot, err = s.history.Snapshot()
+	if err != nil || snapshot[plan.ID].FailureCount != 1 || !slices.Equal(service.calls, []string{"fetch", "fetch"}) {
+		t.Fatalf("tracking affected publication: %+v, %v, %v", snapshot, service.calls, err)
+	}
+	for _, test := range []struct {
+		name string
+		opts policy.Options
+		want []string
+	}{
+		{policy.Mirror, policy.Options{}, []string{"pull"}},
+		{policy.SyncDrive, policy.Options{Pull: "manual", Push: "manual"}, []string{"commit", "fetch"}},
+		{policy.GitLike, policy.Options{Fetch: "poll"}, []string{"fetch"}},
+	} {
+		plan.Profile, plan.Overrides = test.name, test.opts
+		service.calls = nil
+		service.profile = testPolicy(t, plan)
+		req := PlanRequest{ScheduledProfile: profile, Event: policy.Event{Timer: true}}
+		if _, err := runPolicy(t.Context(), service, plan, req); err == nil || len(service.calls) != 0 {
+			t.Fatal("ran a changed profile")
+		}
+		req.ScheduledProfile = service.profile
+		if _, err := runPolicy(t.Context(), service, plan, req); err != nil || !slices.Equal(service.calls, test.want) {
+			t.Fatalf("%s ran %v: %v", test.name, service.calls, err)
+		}
+	}
 }

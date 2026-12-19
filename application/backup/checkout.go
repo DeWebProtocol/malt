@@ -73,6 +73,9 @@ func (p *installRoot) planCheckout(ctx context.Context, entry *installTransactio
 	// Explicit restores can replace the destination as a unit. Sync and
 	// conflict resolution must leave unchanged working files in place.
 	if strings.HasPrefix(p.staging, ".malt-sync-") {
+		if err := preserveLocalEdits(before, after, entry.keepLocal); err != nil {
+			return err
+		}
 		if err := protectLocalPaths(before, after, entry.omitted); err != nil {
 			return err
 		}

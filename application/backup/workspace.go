@@ -13,6 +13,8 @@ import (
 
 	"github.com/dewebprotocol/malt-client/bucketsync"
 	"github.com/dewebprotocol/malt-client/internal/filelock"
+	"github.com/dewebprotocol/malt-client/nodeapi"
+	"github.com/dewebprotocol/malt-client/policy"
 	encryptedfs "github.com/dewebprotocol/malt-client/unixfs/encrypted"
 	model "github.com/dewebprotocol/malt-client/unixfs/model"
 	"github.com/dewebprotocol/malt-client/workspace"
@@ -22,16 +24,20 @@ import (
 // WorkspaceStatus distinguishes the installed or committed tree, the remote
 // tracking ref, and the local authority to install a given root.
 type WorkspaceStatus struct {
-	BucketID    string             `json:"bucket_id"`
-	Branch      string             `json:"branch"`
-	Base        bucketsync.Head    `json:"base"`
-	Remote      bucketsync.Head    `json:"remote"`
-	LocalRoot   string             `json:"local_root,omitempty"`
-	LocalCommit string             `json:"local_commit,omitempty"`
-	Accepted    string             `json:"accepted_root,omitempty"`
-	Pending     bool               `json:"pending"`
-	Conflicts   []string           `json:"conflict_branches,omitempty"`
-	Changes     []workspace.Change `json:"changes"`
+	Policy          policy.Profile       `json:"policy"`
+	BucketID        string               `json:"bucket_id"`
+	Branch          string               `json:"branch"`
+	Base            bucketsync.Head      `json:"base"`
+	Remote          bucketsync.Head      `json:"remote"`
+	Refs            *nodeapi.RefSnapshot `json:"refs,omitempty"`
+	RemoteConflicts []string             `json:"remote_conflict_branches,omitempty"`
+	LocalRoot       string               `json:"local_root,omitempty"`
+	LocalCommit     string               `json:"local_commit,omitempty"`
+	Accepted        string               `json:"accepted_root,omitempty"`
+	Pending         bool                 `json:"pending"`
+	CheckoutPending bool                 `json:"checkout_pending,omitempty"`
+	Conflicts       []string             `json:"conflict_branches,omitempty"`
+	Changes         []workspace.Change   `json:"changes"`
 }
 
 func (s *PlanService) profile() string {
@@ -101,7 +107,14 @@ func (s *PlanService) lockWorkspace() (func(), error) {
 		s.mu.Unlock()
 		return nil, err
 	}
-	return func() { _ = unlock(); s.mu.Unlock() }, nil
+	release := func() { _ = unlock(); s.mu.Unlock() }
+	if s.checkPolicy != nil {
+		if err := s.checkPolicy(s.Policy()); err != nil {
+			release()
+			return nil, err
+		}
+	}
+	return release, nil
 }
 
 func (s *PlanService) indexDir() string { return s.lockPath + ".index" }
@@ -117,8 +130,10 @@ func (s *PlanService) WorkspaceStatus(ctx context.Context) (WorkspaceStatus, err
 	if err != nil {
 		return state, err
 	}
+	state.Policy = s.Policy()
 	state.BucketID, state.Branch = s.plan.BucketID, s.plan.Branch
 	state.Base, state.Remote = refs.Base, refs.Remote
+	state.Refs, state.RemoteConflicts = refs.Refs, refs.RemoteConflicts()
 	last, err := s.lastBackup()
 	if err != nil {
 		return state, err
@@ -130,8 +145,15 @@ func (s *PlanService) WorkspaceStatus(ctx context.Context) (WorkspaceStatus, err
 	if pending != nil {
 		last = &pending.Result
 		state.Pending = pending.Result.Push.Result.Status != "branched"
+	} else {
+		// Status must compare against the installed tree even if the last
+		// sync stopped before recording its new base in plan history.
+		if err := s.resumeInstalledCheckout(last); err != nil {
+			return state, err
+		}
 	}
 	state.LocalRoot, state.LocalCommit = last.LocalRoot, last.LocalCommit
+	state.CheckoutPending = last.CheckoutPending
 	if state.LocalRoot == state.Base.Root {
 		state.LocalCommit = state.Base.CommitID
 	}
@@ -162,28 +184,44 @@ func (s *PlanService) WorkspaceStatus(ctx context.Context) (WorkspaceStatus, err
 	return state, nil
 }
 
-// Fetch only moves the tracking ref. Installation and acceptance are separate.
-func (s *PlanService) Fetch(ctx context.Context) (bucketsync.Head, error) {
+// FetchResult keeps the selected branch generation distinct from the
+// generation of the complete set of remote refs.
+type FetchResult struct {
+	bucketsync.Head
+	Refs *nodeapi.RefSnapshot `json:"refs,omitempty"`
+}
+
+// Fetch only moves tracking refs. Installation and acceptance are separate.
+func (s *PlanService) Fetch(ctx context.Context) (FetchResult, error) {
 	unlock, err := s.lockWorkspace()
 	if err != nil {
-		return bucketsync.Head{}, err
+		return FetchResult{}, err
 	}
 	defer unlock()
+	return s.fetchLocked(ctx)
+}
+
+func (s *PlanService) fetchLocked(ctx context.Context) (FetchResult, error) {
 	refs, err := s.sync.Observe(ctx)
 	if err != nil {
-		return bucketsync.Head{}, err
+		return FetchResult{}, err
 	}
 	head := refs.Remote
-	if head.Root != "" {
-		root, err := cid.Parse(head.Root)
-		if err != nil {
-			return bucketsync.Head{}, err
-		}
-		if err = s.recordObservation(head, root); err != nil {
-			return bucketsync.Head{}, err
-		}
+	if err := s.recordTrackingHead(head); err != nil {
+		return FetchResult{}, err
 	}
-	return head, nil
+	return FetchResult{Head: head, Refs: refs.Refs}, nil
+}
+
+func (s *PlanService) recordTrackingHead(head bucketsync.Head) error {
+	if head.Root == "" {
+		return nil
+	}
+	root, err := cid.Parse(head.Root)
+	if err != nil {
+		return err
+	}
+	return s.recordObservation(head, root)
 }
 
 func (s *PlanService) recordObservation(head bucketsync.Head, root cid.Cid) error {
@@ -194,11 +232,17 @@ func (s *PlanService) recordObservation(head bucketsync.Head, root cid.Cid) erro
 // Commit freezes the exact signed snapshot before any upload. An outstanding
 // commit is never replaced by a later working-tree scan.
 func (s *PlanService) Commit(ctx context.Context, message string) (*Result, error) {
+	if err := s.allowPublish(); err != nil {
+		return nil, err
+	}
 	return s.backup(ctx, message, localCommit)
 }
 
 // Push rechecks local rules but can only replay the frozen request.
 func (s *PlanService) Push(ctx context.Context) (*Result, error) {
+	if err := s.allowPublish(); err != nil {
+		return nil, err
+	}
 	unlock, err := s.lockWorkspace()
 	if err != nil {
 		return nil, err
@@ -211,13 +255,23 @@ func (s *PlanService) Push(ctx context.Context) (*Result, error) {
 	if pending == nil {
 		return nil, fmt.Errorf("no local commit to push")
 	}
-	return s.retryPending(ctx, *pending)
+	result, err := s.retryPending(ctx, *pending)
+	s.trackPublication(result)
+	return result, err
+}
+
+func (s *PlanService) trackPublication(result *Result) {
+	if result != nil && result.Push.Observed != nil {
+		if observeErr := s.recordTrackingHead(result.Push.Observed.Remote); observeErr != nil {
+			result.Push.FetchError = observeErr.Error()
+		}
+	}
 }
 
 // Event silence is a hint to skip a no-op poll, never permission to mutate
 // files. A changed ref goes through the regular scan and checkout path.
 func (s *PlanService) pollUnchanged(ctx context.Context) (*Result, error) {
-	for _, path := range []string{s.syncTransactionPath(), s.restoreTransactionPath()} {
+	for _, path := range []string{s.syncTransactionPath(), s.syncTransactionPath() + ".installed", s.restoreTransactionPath()} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
@@ -226,7 +280,7 @@ func (s *PlanService) pollUnchanged(ctx context.Context) (*Result, error) {
 		return nil, err
 	}
 	last, err := s.lastBackup()
-	if err != nil || last.LocalRoot == "" || last.IndexID == "" || last.ForceSnapshot {
+	if err != nil || last.LocalRoot == "" || last.IndexID == "" || last.ForceSnapshot || last.CheckoutPending {
 		return nil, err
 	}
 	if fp, err := s.manifestFingerprint(); err != nil || fp != last.ManifestFingerprint {

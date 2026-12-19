@@ -48,7 +48,7 @@ func acceptPeerEdit(t *testing.T, d, peer *device) bucketsync.Head {
 	}
 	_, err = d.roots.AcceptObserved(d.alias(), cid.MustParse(head.Root), "unixfs", "", "test")
 	requireOK(t, err)
-	return head
+	return head.Head
 }
 
 func requireLocalOnly(t *testing.T, d *device, name string) {

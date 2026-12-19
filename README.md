@@ -288,8 +288,14 @@ for precedence, approval and examples.
 
 ### Inspect, stage and publish
 
+Applications can combine individual operations through the
+[private workspace API](docs/local-workspace-api.md). The CLI uses the same
+workspace service. A device can run a sync drive, publish periodic backups,
+keep a local mirror or leave each step to the user.
+
 ```bash
 ./bin/malt workspace status documents
+./bin/malt workspace diff documents
 ./bin/malt workspace fetch documents
 ./bin/malt workspace commit documents -m "Update notes"
 ./bin/malt workspace push documents
@@ -303,17 +309,25 @@ workspace can commit offline after its first online publication. This
 version retains one pending commit per plan. Push it before staging more
 work. A confirmed publication can still require local Root acceptance.
 
-### Automatic operation
+### Choose a workspace policy
 
 ```bash
 ./bin/malt daemon start
-./bin/malt backup documents
-./bin/malt sync documents
-./bin/malt backup schedule set documents --watch --every 30s
+./bin/malt workspace policy set documents --profile sync-drive --enable
+./bin/malt workspace policy show documents
 ```
 
-Backup publishes local updates only. Sync also observes the remote Head
-and checks out an accepted version. Unchanged files stay in place.
+The profile applies only to this plan on this device. A new binding starts
+with automation off. `sync-drive` publishes stable edits and pulls accepted
+changes. `backup` publishes in one direction. `mirror` pulls without
+publishing. For manual control, select `git-like` and omit `--enable`.
+See [Workspace policies](docs/sync-watch.md#workspace-policies) for custom
+profiles, offline behavior and per-plan overrides.
+
+The sync drive subscribes to Bucket changes and polls periodically.
+Push normally includes the latest branch snapshot. After
+a server merge, check `malt workspace status` for `checkout_pending` and
+follow the [checkout guidance](docs/sync-watch.md#branches-and-conflicts).
 Staging waits for changed files to settle. A local Office owner file
 can delay a checkout that would displace the open document.
 Checkout of an existing tree requires a volume with hard links. Changed
@@ -359,13 +373,13 @@ is suitable for the daemon, host-filesystem adapter, local API, and an
 authorized browser consumer.
 
 `malt backup --foreground [plan...]` and `malt sync --foreground [plan...]`
-are embedded bypasses when the daemon is
-not running. Daemon and foreground operations share a cross-process lock, so
-they cannot race against the same plan workspace. Automatic plans are
-configured without a GUI and reloaded by the daemon without restart:
+run directly when the daemon is unavailable. Daemon and foreground
+operations share a cross-process lock. The daemon reloads policy changes
+without a restart. To switch a plan to one-way publication every six hours,
+run the first command below. The last command stops background work.
 
 ```bash
-./bin/malt backup schedule set documents --every 6h
+./bin/malt workspace policy set documents --profile backup --interval 6h --enable
 ./bin/malt backup schedule list
 ./bin/malt backup schedule remove documents
 ```
@@ -375,11 +389,6 @@ unchanged bindings. Fingerprints and source paths stay in local owner-only
 state. The history journals the exact candidate, original base, and frozen
 push identity so a lost response is retried without encrypting another
 snapshot.
-
-By default a scheduled backup runs in one direction. For an existing bound
-plan, `malt backup schedule set documents --watch --every 30s`
-checks both the local tree and remote branch Head. The daemon installs only
-accepted Roots and leaves conflicts for review. See [Sync watch](docs/sync-watch.md).
 
 To keep a separate local copy, run `malt backup archive <plan> <directory> --root <CID>`.
 Archives contain **plaintext** under `<directory>/<CID>/` and never overwrite

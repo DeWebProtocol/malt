@@ -38,6 +38,9 @@ type Client struct {
 type Error struct {
 	StatusCode int
 	Message    string
+	// Result can describe a completed publication even when a later
+	// operation (for example, checkout) failed.
+	Result json.RawMessage
 }
 
 func (e *Error) Error() string {
@@ -144,7 +147,8 @@ func (c *Client) do(ctx context.Context, method, route string, expectedStatus in
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		var failure struct {
-			Message string `json:"error"`
+			Message string          `json:"error"`
+			Result  json.RawMessage `json:"result"`
 		}
 		if json.Unmarshal(data, &failure) != nil || strings.TrimSpace(failure.Message) == "" {
 			failure.Message = strings.TrimSpace(string(data))
@@ -152,7 +156,7 @@ func (c *Client) do(ctx context.Context, method, route string, expectedStatus in
 		if failure.Message == "" {
 			failure.Message = response.Status
 		}
-		return &Error{StatusCode: response.StatusCode, Message: failure.Message}
+		return &Error{StatusCode: response.StatusCode, Message: failure.Message, Result: failure.Result}
 	}
 	if response.StatusCode != expectedStatus {
 		return fmt.Errorf("local API returned status %d, want %d", response.StatusCode, expectedStatus)

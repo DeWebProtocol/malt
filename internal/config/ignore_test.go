@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -23,7 +24,7 @@ func TestIgnoreConfigDefaultsAndOverrides(t *testing.T) {
 	if cfg.Workspace.Ignore != workspace.DefaultIgnoreConfig(filepath.Join(home, ".malt-client", "ignore")) || cfg.Workspace.Watch != workspace.DefaultWatchConfig() {
 		t.Fatalf("unexpected defaults %+v", cfg.Workspace)
 	}
-	raw := `{"workspace":{"ignore":{"global_file":"~/.my-ignore","gitignore":false},"watch":{"debounce":"5s"}}}`
+	raw := `{"workspace":{"ignore":{"global_file":"~/.my-ignore","gitignore":false},"watch":{"debounce":"5s"},"sync":{"defaults":{"debounce":"1s"},"profiles":{"photos":{"base":"backup","interval":"6h"}}}}}`
 	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -38,17 +39,22 @@ func TestIgnoreConfigDefaultsAndOverrides(t *testing.T) {
 	if loaded.Workspace.Ignore != want || loaded.Workspace.Watch != timing {
 		t.Fatalf("lost partial settings %+v", loaded.Workspace)
 	}
+	if loaded.Workspace.Sync.Profiles["photos"].Interval != "6h" || loaded.Workspace.Sync.Defaults.Debounce != "1s" {
+		t.Fatal("sync preferences were not loaded")
+	}
 	loaded.Workspace.Ignore.Stignore = false
 	loaded.Workspace.Ignore.Maltignore = false
 	if err := Write(path, loaded); err != nil {
 		t.Fatal(err)
 	}
 	again, err := Load(path)
-	if err != nil || again.Workspace != loaded.Workspace {
+	if err != nil || !reflect.DeepEqual(again.Workspace, loaded.Workspace) {
 		t.Fatalf("round-trip changed settings %#v, %v", again, err)
 	}
 	for _, raw := range []string{
 		`{"workspace":{"ignore":{"global_file":"relative"}}}`,
+		`{"workspace":{"sync":{"profiles":{"photos":{"base":"bad"}}}}}`,
+		`{"workspace":{"sync":{"defaults":{"pull":"sometimes"}}}}`,
 		`{"workspace":{"watch":{"debounce":"-1s"}}}`,
 		`{"workspace":{"watch":{"stability_checks":-1}}}`,
 		`{"workspace":{"watch":{"stability_interval":"0s"}}}`,

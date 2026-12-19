@@ -10,12 +10,12 @@ import (
 
 var conflictCmd = &cobra.Command{
 	Use:   "conflict",
-	Short: "Inspect and resolve encrypted backup conflicts",
+	Short: "Inspect Bucket conflicts and resolve local backup conflicts",
 }
 
 var conflictListCmd = &cobra.Command{
 	Use:   "list",
-	Short: "List unresolved backup conflict branches and local merge checkouts",
+	Short: "List last fetched conflict branches and local merge checkouts",
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		cfg, err := loadRuntimeConfig()
@@ -41,7 +41,7 @@ var conflictListCmd = &cobra.Command{
 			if err != nil {
 				return err
 			}
-			if len(status.Stashes) != 0 || status.Checkout != nil {
+			if len(status.RemoteConflicts) != 0 || len(status.Stashes) != 0 || status.Checkout != nil {
 				statuses = append(statuses, status)
 			}
 		}

@@ -109,7 +109,7 @@ func expectFile(t *testing.T, base, name, value string) {
 	}
 }
 
-func initialDevice(t *testing.T, layout, encryption string) *device {
+func emptyDevice(t *testing.T, layout, encryption string) *device {
 	t.Helper()
 	data := memory.New()
 	t.Cleanup(func() { requireOK(t, data.Close()) })
@@ -121,6 +121,12 @@ func initialDevice(t *testing.T, layout, encryption string) *device {
 	plan := backup.Plan{ID: "plan-a", Name: "docs", BucketID: n.BucketID(), Layout: layout, Encryption: encryption, Branch: "main", CreatedAt: now, UpdatedAt: now, Enabled: true, Bindings: []backup.Binding{{ID: "binding", Name: "docs", PathName: "docs", Source: t.TempDir(), CreatedAt: now}}}
 	d := &device{plan: plan, dir: t.TempDir(), link: &testLink{RoundTripper: roundTrip{h}}}
 	d.open(t)
+	return d
+}
+
+func initialDevice(t *testing.T, layout, encryption string) *device {
+	t.Helper()
+	d := emptyDevice(t, layout, encryption)
 	d.write(t, "value.txt", "first")
 	r, err := d.svc.Sync(t.Context(), "first")
 	if !errors.Is(err, backup.ErrUnacceptedRoot) || r == nil {
@@ -228,7 +234,7 @@ func TestWorkspaceRejectedFetchCannotRebaseUnseenEdits(t *testing.T) {
 			_, err = d.roots.AcceptObserved(d.alias(), cid.MustParse(head.Root), "unixfs", "", "test")
 			requireOK(t, err)
 			merged, err := d.svc.SyncWithOptions(ctx, "combine", backup.SyncOptions{Watch: true})
-			if !errors.Is(err, backup.ErrUnacceptedRoot) || merged == nil || merged.Base != head || merged.Push.Result.Status != "fast_forward" {
+			if !errors.Is(err, backup.ErrUnacceptedRoot) || merged == nil || merged.Base != head.Head || merged.Push.Result.Status != "fast_forward" {
 				t.Fatalf("independent files did not merge: %v, %+v", err, merged)
 			}
 			expectFile(t, d.plan.Bindings[0].Source, "value.txt", "second")
@@ -344,7 +350,7 @@ func TestWorkspaceResolutionResumesAfterFailedStaging(t *testing.T) {
 	d.open(t)
 	r, err := d.svc.Backup(ctx, "retry resolution")
 	requireOK(t, err)
-	if r.Base != accepted || r.Push.Result.Status != "fast_forward" {
+	if r.Base != accepted.Head || r.Push.Result.Status != "fast_forward" {
 		t.Fatalf("resumed with wrong parent: %+v", r)
 	}
 	expectFile(t, d.plan.Bindings[0].Source, "value.txt", "mine")

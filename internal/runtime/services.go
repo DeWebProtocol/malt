@@ -16,6 +16,7 @@ import (
 	"github.com/dewebprotocol/malt-client/bucketsync"
 	clientconfig "github.com/dewebprotocol/malt-client/internal/config"
 	"github.com/dewebprotocol/malt-client/internal/keyring"
+	"github.com/dewebprotocol/malt-client/policy"
 	gatewayclient "github.com/dewebprotocol/malt-client/transport"
 	truststore "github.com/dewebprotocol/malt-client/trust"
 	"github.com/dewebprotocol/malt-client/unixfs"
@@ -91,15 +92,22 @@ func (s *Services) PlanStore(cfg *clientconfig.Config) (*clientbackup.PlanStore,
 	return clientbackup.OpenPlanStore(cfg.Backup.PlansPath)
 }
 
-// PinEmptyWorkspace records an empty branch checked at bind time. It
+// PinEmptyWorkspace fetches the complete ref set when opening a new workspace. It
 // cannot reset a known non-empty reference or replace unpublished work.
-func PinEmptyWorkspace(cfg *clientconfig.Config, remote *gatewayclient.Client) error {
+func PinEmptyWorkspace(ctx context.Context, cfg *clientconfig.Config, remote *gatewayclient.Client) error {
 	if cfg == nil || remote == nil {
 		return fmt.Errorf("workspace requires a configured Bucket")
 	}
 	refs, err := bucketsync.OpenRemoteBranch(cfg.Workspace.StatePath, remote, remote.SelectedBucket(), remote.SelectedBucketBranch())
 	if err != nil {
 		return err
+	}
+	current, err := refs.Observe(ctx)
+	if err != nil {
+		return err
+	}
+	if current.Remote != (bucketsync.Head{}) {
+		return fmt.Errorf("Bucket branch %q already has data; no plan was bound. First run `malt restore --bucket %s --branch %s <directory>` in a separate directory", current.Branch, current.BucketID, current.Branch)
 	}
 	return refs.AdvanceBase(bucketsync.Head{}, bucketsync.Head{})
 }
@@ -183,8 +191,16 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 	if err != nil {
 		return nil, err
 	}
+	var checkPolicy func(policy.Profile) error
 	var restoreProtected []string
 	for _, existingPlan := range allPlans {
+		// A restore preview may have no saved plan. Only bound workspaces
+		// can have queued work from a previous configuration.
+		if plan.ID == existingPlan.ID {
+			checkPolicy = func(profile policy.Profile) error {
+				return s.checkWorkspacePolicy(cfg, plan, profile)
+			}
+		}
 		for _, binding := range existingPlan.Bindings {
 			restoreProtected = append(restoreProtected, binding.Source)
 		}
@@ -193,12 +209,13 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 		s.ProtectedPaths(cfg),
 		statePath, statePath+".lock", operationLock,
 		operationLock+".sync-transaction.json", operationLock+".restore-transaction.json",
+		operationLock+".sync-transaction.json.installed",
 		operationLock+".conflicts", operationLock+".encrypted-snapshots",
 		operationLock+".index", operationLock+".outbox", PlanIgnorePath(cfg, plan.ID),
 	)
 	service, resultErr = clientbackup.NewPlanServiceWithRelease(clientbackup.PlanServiceOptions{
 		Plan: plan, LockPath: operationLock, Keys: keys, Sync: syncer,
-		Ignore: &cfg.Workspace.Ignore, Watch: cfg.Workspace.Watch,
+		CheckPolicy: checkPolicy, Policies: cfg.Workspace.PolicyCatalog(), Ignore: &cfg.Workspace.Ignore, Watch: cfg.Workspace.Watch,
 		Filesystem: filesystem, History: history, Roots: roots,
 		Protected: protected, RestoreProtected: restoreProtected,
 	}, blocks.Close)

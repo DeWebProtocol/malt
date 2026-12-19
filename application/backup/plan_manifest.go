@@ -136,6 +136,17 @@ func observationSource(datasetID string) string {
 }
 
 func validatePlanManifest(manifest planManifest, local Plan) error {
+	if err := validateBindingCoverage(manifest, local); err != nil {
+		return err
+	}
+	if len(manifest.Bindings) != len(local.Bindings) {
+		return fmt.Errorf("remote backup plan binding count does not match local plan metadata")
+	}
+	return nil
+}
+
+// Every remote binding must be accounted for, including its original path.
+func validateBindingCoverage(manifest planManifest, local Plan) error {
 	if manifest.Version != 1 || manifest.PlanID != local.ID || manifest.PlanName != local.Name ||
 		manifest.Branch != local.Branch || len(manifest.Bindings) == 0 {
 		return fmt.Errorf("remote backup plan manifest does not match the selected local plan")
@@ -157,9 +168,6 @@ func validatePlanManifest(manifest planManifest, local Plan) error {
 			return fmt.Errorf("remote backup plan has duplicate path names")
 		}
 		seenNames[binding.PathName] = struct{}{}
-	}
-	if len(manifest.Bindings) != len(localBindings) {
-		return fmt.Errorf("remote backup plan binding count does not match local plan metadata")
 	}
 	return nil
 }

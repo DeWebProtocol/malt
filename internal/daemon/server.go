@@ -24,11 +24,12 @@ import (
 const lifecycleInstanceHeader = "X-Malt-Client-Instance"
 
 type Server struct {
-	roots    *application.Roots
-	mux      *http.ServeMux
-	instance string
-	plans    clientbackup.PlanRunner
-	mounts   MountController
+	roots         *application.Roots
+	mux           *http.ServeMux
+	instance      string
+	plans         clientbackup.PlanRunner
+	openWorkspace func(string) (Workspace, error)
+	mounts        MountController
 }
 
 func New(store *truststore.Store) (*Server, error) {
@@ -43,9 +44,10 @@ func NewWithInstance(store *truststore.Store, instance string) (*Server, error) 
 }
 
 type Options struct {
-	Instance string
-	Plans    clientbackup.PlanRunner
-	Mounts   MountController
+	Instance      string
+	Plans         clientbackup.PlanRunner
+	OpenWorkspace func(string) (Workspace, error)
+	Mounts        MountController
 }
 
 type MountController interface {
@@ -62,7 +64,7 @@ func NewWithOptions(store *truststore.Store, opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{roots: roots, mux: http.NewServeMux(), instance: opts.Instance, plans: opts.Plans, mounts: opts.Mounts}
+	s := &Server{roots: roots, mux: http.NewServeMux(), instance: opts.Instance, plans: opts.Plans, openWorkspace: opts.OpenWorkspace, mounts: opts.Mounts}
 	s.routes()
 	return s, nil
 }
@@ -70,6 +72,7 @@ func NewWithOptions(store *truststore.Store, opts Options) (*Server, error) {
 func (s *Server) Handler() http.Handler { return s.mux }
 
 func (s *Server) routes() {
+	s.workspaceRoutes()
 	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "role": "trusted-client"})
 	})

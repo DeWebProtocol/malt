@@ -600,3 +600,28 @@ func TestOpenRejectsOtherVersionsWithoutRewritingState(t *testing.T) {
 		})
 	}
 }
+
+func TestFirstAcceptanceRetainsButCannotPromoteBootstrapSibling(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "roots.json")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.AddCandidate("docs", candidateRoot, "", "local"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Trust("docs", testRoot, "unixfs", "", "explicit"); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = reopened.AcceptCandidate("docs", candidateRoot, "stale"); !errors.Is(err, ErrStaleCandidate) {
+		t.Fatalf("bootstrap sibling: %v", err)
+	}
+	state, err := reopened.GetState("docs")
+	if err != nil || state.Accepted.Root != testRoot || len(state.Candidates) != 1 || state.Candidates[0].BaseRoot != "" || state.Candidates[0].Root != candidateRoot {
+		t.Fatalf("lost outbox provenance %+v: %v", state, err)
+	}
+}

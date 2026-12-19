@@ -160,6 +160,9 @@ func runDaemonServe(*cobra.Command, []string) (result error) {
 	}
 	server, err := clientdaemon.NewWithOptions(store, clientdaemon.Options{
 		Instance: instance, Plans: planRunner, Mounts: mountManager,
+		OpenWorkspace: func(selector string) (clientdaemon.Workspace, error) {
+			return planRunner.OpenWorkspace(selector)
+		},
 	})
 	if err != nil {
 		return err

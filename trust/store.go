@@ -539,9 +539,8 @@ func normalizeRootState(alias string, value RootState) (RootState, error) {
 		if value.Accepted == nil && candidate.BaseRoot != "" {
 			return RootState{}, fmt.Errorf("trusted-root alias %q bootstrap candidate has a base root", alias)
 		}
-		if value.Accepted != nil && candidate.BaseRoot == "" {
-			return RootState{}, fmt.Errorf("trusted-root alias %q candidate has no accepted base root", alias)
-		}
+		// A bootstrap sibling can remain as provenance for a signed
+		// outbox entry. AcceptCandidate rejects it as stale after bootstrap.
 		if value.Accepted != nil && candidate.Root == value.Accepted.Root {
 			continue
 		}
@@ -628,7 +627,6 @@ func sortObservations(values []ObservedHead) {
 
 func acceptRoot(value *RootState, root, source string, acceptedAt time.Time) {
 	previous := ""
-	bootstrap := value.Accepted == nil
 	if value.Accepted != nil && value.Accepted.Root != root {
 		previous = value.Accepted.Root
 	} else if value.Accepted != nil {
@@ -637,11 +635,9 @@ func acceptRoot(value *RootState, root, source string, acceptedAt time.Time) {
 	value.Accepted = &AcceptedRootState{
 		Root: root, PreviousRoot: previous, Source: source, AcceptedAt: acceptedAt,
 	}
-	if bootstrap {
-		value.Candidates = nil
-	} else {
-		value.Candidates = removeCandidate(value.Candidates, root)
-	}
+	// Retain siblings, including a first commit signed before a different
+	// device won the empty branch. They cannot become the new trusted base.
+	value.Candidates = removeCandidate(value.Candidates, root)
 }
 
 func normalizeAlias(alias string) string { return strings.TrimSpace(alias) }
