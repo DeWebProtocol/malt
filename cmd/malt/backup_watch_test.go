@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dewebprotocol/malt-client/policy"
 	"github.com/dewebprotocol/malt-client/workspace"
 )
 
@@ -21,7 +22,16 @@ func TestWatchWakeRespectsFailureBackoff(t *testing.T) {
 	if attempt.due(now) {
 		t.Fatal("remote change bypassed failure backoff")
 	}
-	attempt.remoteChanged, attempt.failed = false, false
+	attempt.profile, _ = (policy.Catalog{}).Resolve(policy.SyncDrive, policy.Options{})
+	attempt.nextRefresh = now.Add(time.Minute)
+	if !attempt.refreshDue(now) {
+		t.Fatal("backoff blocked a read-only ref notification")
+	}
+	attempt.remoteChanged = false
+	if attempt.refreshDue(now) || !attempt.refreshDue(attempt.nextRefresh) {
+		t.Fatal("ref refresh timer ignored")
+	}
+	attempt.failed = false
 	attempt.watch = workspace.NewWatch("docs", []string{t.TempDir()})
 	defer attempt.watch.Close()
 	if !attempt.due(now) {

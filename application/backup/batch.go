@@ -5,15 +5,19 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/dewebprotocol/malt-client/policy"
 )
 
 type PlanRequest struct {
 	// Only in-process scheduler calls carry a plan revision. The batch
 	// runner rechecks it after acquiring its lock and reloading the catalog.
-	ScheduledRevision time.Time `json:"-"`
-	Plans             []string  `json:"plans,omitempty"`
-	Message           string    `json:"message,omitempty"`
-	MergeConflicts    bool      `json:"merge_conflicts,omitempty"`
+	Event             policy.Event   `json:"-"`
+	ScheduledProfile  policy.Profile `json:"-"`
+	ScheduledRevision time.Time      `json:"-"`
+	Plans             []string       `json:"plans,omitempty"`
+	Message           string         `json:"message,omitempty"`
+	MergeConflicts    bool           `json:"merge_conflicts,omitempty"`
 }
 
 type PlanRun struct {

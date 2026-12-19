@@ -11,7 +11,8 @@ malt bucket create documents
 malt backup bind ~/Documents --bucket documents --preview
 malt backup bind ~/Documents --bucket documents
 malt daemon start
-malt backup schedule set documents --watch --every 30s
+malt workspace policy set documents --profile sync-drive --enable
+malt workspace policy show documents
 malt backup schedule list
 ```
 
@@ -27,28 +28,108 @@ Use the original branch to restore that snapshot. To start another
 encrypted working tree, bind
 a separate directory to an empty branch or a new encrypted Bucket.
 
+## Workspace policies
+
+A plan's policy belongs to one device. Two machines can use the same Bucket
+with different policies. A fresh binding starts with automation off. The
+daemon runs the selected background actions only when enabled.
+
+| Built-in profile | Local edits | Remote changes | Default timing |
+| --- | --- | --- | --- |
+| `sync-drive` | Commit stable edits and push | Subscribe and pull accepted versions | Events and 30 s polling |
+| `backup` | Commit and push on a timer | Refresh refs on publication, never pull | 24 h |
+| `git-like` | Explicit commit and push | Explicit fetch and pull | Manual |
+| `mirror` | Refuse publication | Subscribe and pull into a clean tree | Events and 30 s polling |
+
+`policy set` replaces the profile and local overrides. Omit `--enable` to
+stop automation, including when switching to the manual profile.
+`policy show` reports the resulting options and whether automation is on.
+Choose one of these alternatives for the bound plan.
+
+```sh
+malt workspace policy set documents --profile git-like
+malt workspace policy set documents --profile backup --interval 6h --enable
+malt workspace policy set documents --profile mirror --enable
+```
+
+For reusable settings, add a `sync` object under `workspace` in
+`~/.malt-client/config.json`. Each custom profile names one built-in base.
+Values apply in order from the base to `sync.defaults`, then the named
+profile and finally the plan's command-line overrides. An unset debounce
+uses `workspace.watch.debounce`.
+
+```json
+{
+  "workspace": {
+    "sync": {
+      "defaults": { "debounce": "3s" },
+      "profiles": {
+        "review": {
+          "base": "sync-drive",
+          "merge": "preserve",
+          "conflict": "notify",
+          "fetch": "poll",
+          "interval": "2m"
+        }
+      }
+    }
+  }
+}
+```
+
+```sh
+malt workspace policy set documents --profile review --interval 1m --enable
+```
+
+This plan polls once a minute and still watches local files. A diverging
+push requests a preserved branch. Other plans can inherit the two-minute
+interval. Run `malt workspace policy set --help` for the available settings.
+
+On a plan with no explicit profile, `malt backup schedule set documents`
+selects `backup`. Changing only `--every` keeps an existing profile.
+`--watch` explicitly selects `sync-drive`. The current pre-release plan
+format rejects the retired `watch` field without migration. The separate
+`workspace.watch` timing settings in the client configuration still apply.
+
+### Offline edits
+
+With `offline=coalesce`, the default for automatic backups and sync drives,
+an unreachable signing identity service leaves edits in the working tree.
+After reconnecting, the next attempt scans the latest contents. With
+`offline=freeze`, a device with a cached author and signing key can retain a
+signed snapshot for later publication. An explicit `workspace commit` always
+requests a frozen snapshot. A first-time device must establish its identity
+online. A failed signature leaves no new commit queued for publication.
+
+Once a commit is frozen, later edits stay in the working tree. A lost
+response or a profile change cannot replace the pending snapshot or change
+its signed merge policy. Publication rechecks the signed author's identity.
+
 ## Local operations
+
+Local applications can invoke these same operations through the
+[private daemon API](local-workspace-api.md). The Go client's `Watch`
+reports ref changes. The application decides when to pull or publish.
 
 ```sh
 malt workspace status documents
+malt workspace diff documents
 malt workspace fetch documents
 malt workspace commit documents -m "Edit notes"
 malt workspace push documents
 ```
 
-- Status compares the working tree with the local index. Paths are relative
-  to a binding ID. Check `malt backup list` for the corresponding directory.
+- Status compares the working tree with the local index. Diff lists just
+  the changes. Paths are relative to a binding ID. Check `malt backup list`
+  for the corresponding directory.
 - Fetch updates all remote tracking refs and records the selected branch as
   an observation. It leaves the working tree, accepted Root and edit base
   unchanged. The top-level `revision` belongs to the selected branch.
   `refs.revision` covers the entire Bucket, including named and conflict
   branches. A new conflict can change only the latter.
 - Commit records the index, local blocks, locally computed authentication
-  candidates and signed publication request. The first publication
-  initializes the workspace online, including the signing author.
-  Subsequent commits can be made offline with the device key. A plan
-  holds one unpublished commit at a time. A later edit stays in the working
-  tree until the next commit.
+  candidates and signed publication request. A plan holds one unpublished
+  commit at a time.
 - Push rechecks local ignore rules and publishes the frozen commit without
   rebuilding it. A retry after a lost response uses
   its original parent, signature and operation ID. Publishing requires
@@ -58,9 +139,14 @@ malt workspace push documents
   lacks a usable snapshot. If `push.fetch_error` is present,
   repeat `malt workspace fetch <plan>` to refresh the last snapshot. The
   acknowledged Push remains complete.
-- `malt backup` and `malt sync` combine these steps. A scheduled backup
-  only publishes. Enabling watch replaces the one-way schedule for the
-  selected plan. Both scheduled modes can publish an existing pending commit.
+- `malt workspace pull documents` fetches and attempts to install an accepted
+  Head without uploading files. To select the exact last fetched Head, use
+  `malt workspace checkout documents --commit ID --root CID --revision N`.
+  Supply the selected branch revision. Both operations check for pending
+  commits and local edits before replacing files.
+- `malt backup` combines commit and push. `malt sync` also reconciles the
+  remote Head. The one-way backup profile blocks pull and two-way sync.
+  In a mirror, sync performs a pull and publication is disabled.
 
 The local index includes filenames, file metadata and plaintext content
 identifiers. Ordinary UnixFS snapshots stage plaintext. Encrypted plans stage
@@ -202,11 +288,12 @@ the paths before retrying.
 
 ## How watch handles changes
 
-The daemon reads schedules every five seconds. With `--watch` it coalesces
+The daemon reads schedules every five seconds. With `sync-drive` it coalesces
 local filesystem events and subscribes to Bucket changes over SSE. A new
 revision can bring forward the next sync, including after reconnect.
 Notifications already covered by a completed sync can be skipped. Neither
-local nor remote events bypass failure backoff. Periodic checks continue
+local nor remote events bypass write backoff. Ref discovery can continue
+while publication is waiting to retry. Periodic checks continue
 even when the stream is unavailable. The default polling interval is
 30 seconds and the minimum is five.
 A continuously watched, unchanged workspace can check the remote Head
@@ -254,13 +341,18 @@ before removing them. No automatic deletion policy covers these copies.
 ## Branches and conflicts
 
 Two edits based on the same version can produce a preserved branch.
-When the remote Root is accepted, watch can reconcile independent paths
+`merge=auto` allows the Gateway to merge compatible changes during Push.
+`merge=preserve` requests a separate branch on divergence. The local
+`conflict` setting controls the next step during automatic two-way sync.
+`notify` leaves the branch for review. With `merge` and an accepted
+remote Root, the client can reconcile independent paths
 using the common base, preserved local commit and accepted remote version.
 The client publishes the combined tree as a signed update to that remote
 parent. An automatic or manual merge keeps paths tracked by either parent.
 New files created while editing the merge result are subject to the local
-ignore rules. The original local branch remains available. A server-generated
-merge is a separate operation.
+ignore rules. The original local branch remains available. For a previously
+preserved local conflict, run `malt workspace merge documents` explicitly
+after accepting the remote Root. This can publish a merged commit.
 
 The `checkout_pending` flag in workspace status means the client still
 needs to reconcile a server merge or a newer tip observed alongside the
@@ -287,7 +379,9 @@ local conflict stash can be resolved in this working tree.
 If paths conflict locally, run `malt conflict list` and inspect the reported
 `base`, `local`, `remote` and `merged` directories. The editable copy
 includes independent changes from both sides and starts with the local
-choice at conflicting paths. Resolve those paths in `merged` before running `malt conflict resolve documents --manual`. A changed
+choice at conflicting paths. Resolve those paths in `merged` before running
+`malt conflict resolve documents --manual`. Keep the directory itself in
+place. A missing merge directory stops resolution. A changed
 remote revision blocks a stale manual resolution. Keep your work and
 compare it with a fresh restore. Use `--keep-local` or `--keep-remote`
 only when intentionally choosing one complete version. The CLI can also
@@ -302,5 +396,5 @@ switch to one-way backup, use the appropriate command below.
 
 ```sh
 malt backup schedule remove documents
-malt backup schedule set documents --every 6h
+malt workspace policy set documents --profile backup --interval 6h --enable
 ```

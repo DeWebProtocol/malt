@@ -15,7 +15,24 @@ type frozenPublisher interface {
 	PublishFrozen(context.Context, string, cid.Cid) error
 }
 type stashSigner interface {
+	PrepareCommit(context.Context, cid.Cid, bucketsync.Head, string, bucketsync.CommitOptions) (bucketsync.Stash, error)
 	SignStash(context.Context, bucketsync.Stash, bool) (bucketsync.Stash, error)
+}
+
+func (s *PlanService) prepareCommit(ctx context.Context, candidate cid.Cid, base bucketsync.Head, message string, mode backupMode) (bucketsync.Stash, error) {
+	signer, ok := s.sync.(stashSigner)
+	if !ok {
+		return bucketsync.Stash{}, fmt.Errorf("workspace lacks a local commit signer")
+	}
+	profile := s.Policy()
+	opts := bucketsync.CommitOptions{
+		LocalOnly:     mode == localCommit || mode == scheduledCommit && profile.Offline == "freeze",
+		FreezeOffline: profile.Offline == "freeze",
+	}
+	if profile.Merge == "preserve" {
+		opts.MergePolicy = "preserve"
+	}
+	return signer.PrepareCommit(ctx, candidate, base, message, opts)
 }
 
 // This directory is private to a plan. Temporary snapshot recovery must

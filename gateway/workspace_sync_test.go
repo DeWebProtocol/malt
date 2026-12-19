@@ -109,7 +109,7 @@ func expectFile(t *testing.T, base, name, value string) {
 	}
 }
 
-func initialDevice(t *testing.T, layout, encryption string) *device {
+func emptyDevice(t *testing.T, layout, encryption string) *device {
 	t.Helper()
 	data := memory.New()
 	t.Cleanup(func() { requireOK(t, data.Close()) })
@@ -121,6 +121,12 @@ func initialDevice(t *testing.T, layout, encryption string) *device {
 	plan := backup.Plan{ID: "plan-a", Name: "docs", BucketID: n.BucketID(), Layout: layout, Encryption: encryption, Branch: "main", CreatedAt: now, UpdatedAt: now, Enabled: true, Bindings: []backup.Binding{{ID: "binding", Name: "docs", PathName: "docs", Source: t.TempDir(), CreatedAt: now}}}
 	d := &device{plan: plan, dir: t.TempDir(), link: &testLink{RoundTripper: roundTrip{h}}}
 	d.open(t)
+	return d
+}
+
+func initialDevice(t *testing.T, layout, encryption string) *device {
+	t.Helper()
+	d := emptyDevice(t, layout, encryption)
 	d.write(t, "value.txt", "first")
 	r, err := d.svc.Sync(t.Context(), "first")
 	if !errors.Is(err, backup.ErrUnacceptedRoot) || r == nil {

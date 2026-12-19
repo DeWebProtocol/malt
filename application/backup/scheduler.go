@@ -17,6 +17,7 @@ import (
 	"github.com/dewebprotocol/malt-client/internal/securefile"
 	"github.com/dewebprotocol/malt-client/internal/strictjson"
 	"github.com/dewebprotocol/malt-client/nodeapi"
+	"github.com/dewebprotocol/malt-client/policy"
 	encryptedfs "github.com/dewebprotocol/malt-client/unixfs/encrypted"
 )
 
@@ -149,7 +150,18 @@ func (h *History) Conflict() (*ConflictCheckout, error) {
 	return &conflict, nil
 }
 
+func (p PendingBackup) checkFrozenCommit() error {
+	if p.Frozen && (p.SignedCommit == nil || p.StashID == "" || p.PushID == "" ||
+		p.SignedCommit.ID == "" || p.SignedCommit.ID != p.Result.LocalCommit) {
+		return fmt.Errorf("%w: frozen publication lacks a complete signed commit", ErrPendingWorkspace)
+	}
+	return nil
+}
+
 func (h *History) SetPending(pending PendingBackup) error {
+	if err := pending.checkFrozenCommit(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(pending.BucketID) == "" || strings.TrimSpace(pending.PlanID) == "" ||
 		pending.PlanID != pending.Result.PlanID || strings.TrimSpace(pending.Result.Source) == "" ||
 		strings.TrimSpace(pending.Result.CandidateRoot) == "" || pending.CreatedAt.IsZero() {
@@ -221,6 +233,9 @@ func (h *History) MarkPendingStaged(candidate string, stash bucketsync.Stash) er
 	return h.mutate(func(value *historyFile) error {
 		if value.Pending == nil || value.Pending.Result.CandidateRoot != candidate {
 			return fmt.Errorf("pending backup candidate %s is unavailable", candidate)
+		}
+		if value.Pending.Frozen {
+			return fmt.Errorf("cannot change the signed stash for a frozen publication")
 		}
 		if stash.Base != value.Pending.Result.Base || stash.Message != value.Pending.Message ||
 			stash.ChangeSetCID != "" || (stash.Status != "pending" && stash.Status != "branched") {
@@ -447,21 +462,25 @@ func cloneConflictCheckout(value ConflictCheckout) ConflictCheckout {
 
 // NextScheduledAttempt preserves retry backoff across daemon restarts. A
 // changed schedule takes effect at the next tick, even after a long interval.
-func NextScheduledAttempt(plan Plan, state PlanState) time.Time {
+func NextScheduledAttempt(plan Plan, state PlanState, profile policy.Profile) time.Time {
 	if state.FailureCount > 0 && !state.LastAttemptAt.Before(plan.UpdatedAt) {
-		return state.LastAttemptAt.Add(retryDelay(plan, state.FailureCount))
+		return state.LastAttemptAt.Add(retryDelay(profile, state.FailureCount))
 	}
-	if state.LastResult != nil && !state.LastResult.CompletedAt.Before(plan.UpdatedAt) {
-		return state.LastResult.CompletedAt.Add(plan.Every)
+	success := state.LastSuccessAt
+	if state.LastResult != nil && state.LastResult.CompletedAt.After(success) {
+		success = state.LastResult.CompletedAt
+	}
+	if !success.Before(plan.UpdatedAt) {
+		return success.Add(profile.Period())
 	}
 	return time.Time{}
 }
 
-func retryDelay(plan Plan, failures int) time.Duration {
-	if !plan.Watch {
-		return max(30*time.Second, min(plan.Every, 5*time.Minute))
+func retryDelay(profile policy.Profile, failures int) time.Duration {
+	if !profile.Observes() && !profile.WatchesFiles() {
+		return max(30*time.Second, min(profile.Period(), 5*time.Minute))
 	}
-	delay := max(plan.Every, ScheduleTick)
+	delay := max(profile.Period(), ScheduleTick)
 	for i := 1; i < failures && delay < 5*time.Minute; i++ {
 		delay = min(2*delay, 5*time.Minute)
 	}
@@ -469,14 +488,29 @@ func retryDelay(plan Plan, failures int) time.Duration {
 }
 
 // RunScheduledPlan selects a single operation for one persisted plan. Manual
-// Sync remains interactive at the CLI. The scheduler never requests a merge.
-func RunScheduledPlan(ctx context.Context, runner PlanRunner, history *History, plan Plan, state PlanState) (time.Time, error) {
+// Sync remains interactive at the CLI. Only the resolved profile can allow an automated merge.
+func RunScheduledPlan(ctx context.Context, runner PlanRunner, history *History, plan Plan, state PlanState, profile policy.Profile, event policy.Event) (time.Time, error) {
 	now := time.Now().UTC()
 	if err := ctx.Err(); err != nil {
 		return time.Time{}, err
 	}
-	if !plan.Enabled || plan.Every <= 0 || plan.UpdatedAt.IsZero() {
+	if !plan.Scheduled() || plan.UpdatedAt.IsZero() {
 		return time.Time{}, fmt.Errorf("schedule for %s is inactive", plan.Name)
+	}
+	action := profile.Decide(event)
+	if action == policy.Idle {
+		return now.Add(profile.Period()), nil
+	}
+	run := runner.SyncPlans
+	if action == policy.Publish {
+		run = runner.BackupPlans
+	}
+	request := PlanRequest{Plans: []string{plan.ID}, Message: plan.Message, ScheduledRevision: plan.UpdatedAt, ScheduledProfile: profile, Event: event}
+	// An independent observation must never forgive a failed publication,
+	// or postpone the next scheduled upload.
+	if event.TrackingOnly || (!event.Timer && action == policy.Fetch) {
+		_, err := run(ctx, request)
+		return NextScheduledAttempt(plan, state, profile), err
 	}
 	if state.LastAttemptAt.Before(plan.UpdatedAt) {
 		state.FailureCount = 0
@@ -484,14 +518,17 @@ func RunScheduledPlan(ctx context.Context, runner PlanRunner, history *History, 
 	if err := history.recordAttempt(plan.ID, now, plan.UpdatedAt); err != nil {
 		return now.Add(time.Minute), err
 	}
-	run := runner.BackupPlans
-	if plan.Watch {
-		run = runner.SyncPlans
-	}
-	result, err := run(ctx, PlanRequest{Plans: []string{plan.ID}, Message: plan.Message, ScheduledRevision: plan.UpdatedAt})
+	result, err := run(ctx, request)
 	finished := time.Now().UTC()
 	if err == nil {
-		return finished.Add(plan.Every), nil
+		// Fetch and commit-only operations do not replace the installed baseline.
+		if action == policy.Fetch || action == policy.Commit {
+			err = history.update(plan.ID, func(value *PlanState) {
+				value.LastCheckedAt, value.LastSuccessAt = finished, finished
+				value.AttemptActive, value.FailureCount, value.LastError = false, 0, ""
+			})
+		}
+		return finished.Add(profile.Period()), err
 	}
 	// The batch error summarizes counts. Keep the actionable trust or
 	// conflict message in the history shown by schedule list as well.
@@ -499,5 +536,5 @@ func RunScheduledPlan(ctx context.Context, runner PlanRunner, history *History, 
 		err = fmt.Errorf("%w: %s", err, result.Failures[0].Error)
 	}
 	err = errors.Join(err, history.RecordPlanFailure(plan.ID, finished, err))
-	return finished.Add(retryDelay(plan, state.FailureCount+1)), err
+	return finished.Add(retryDelay(profile, state.FailureCount+1)), err
 }

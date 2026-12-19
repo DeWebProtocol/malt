@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dewebprotocol/malt-client/policy"
 )
 
 type batchTestEnvironment struct {
@@ -32,10 +34,13 @@ func (e *batchTestEnvironment) PlanService(plan Plan) (PlanOperations, error) {
 	if err := e.buildErr[plan.ID]; err != nil {
 		return nil, err
 	}
-	return e.services[plan.ID], nil
+	s := e.services[plan.ID]
+	s.profile, _ = plan.ResolvePolicy(policy.Catalog{})
+	return s, nil
 }
 
 type batchTestService struct {
+	profile      policy.Profile
 	backupResult *Result
 	backupErr    error
 	syncResult   *Result
@@ -47,6 +52,19 @@ type batchTestService struct {
 	closeErr     error
 }
 
+func (s *batchTestService) Policy() policy.Profile { return s.profile }
+func (s *batchTestService) Fetch(context.Context) (FetchResult, error) {
+	s.calls = append(s.calls, "fetch")
+	return FetchResult{}, nil
+}
+func (s *batchTestService) Pull(context.Context) (*Result, error) {
+	s.calls = append(s.calls, "pull")
+	return s.syncResult, s.syncErr
+}
+func (s *batchTestService) ScheduledCommit(context.Context, string) (*Result, error) {
+	s.calls = append(s.calls, "commit")
+	return s.backupResult, s.backupErr
+}
 func (s *batchTestService) Close() error {
 	s.closes++
 	return s.closeErr

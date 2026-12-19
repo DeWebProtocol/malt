@@ -307,7 +307,13 @@ uses the encrypted filesystem profile and supports multiple bindings.
 discover the encrypted manifest or establish a single ordinary workspace on
 a new device.
 
-Under the same plan lease, `PlanService` provides four workspace operations.
+Package `policy` resolves local profile settings and chooses actions from
+timer, file and remote events. `PlanStore.SetPolicy` saves the device's
+profile and local overrides. The daemon runs the resulting policy only
+when enabled. See [workspace policies](sync-watch.md#workspace-policies)
+and the [local workspace API](local-workspace-api.md).
+
+Under the same plan lease, `PlanService` provides these workspace operations.
 
 - `WorkspaceStatus` compares disk contents with the local index and reports
   the local, remote and accepted states separately.
@@ -320,6 +326,14 @@ Under the same plan lease, `PlanService` provides four workspace operations.
   initialized local state offline.
 - `Push` replays the frozen snapshot and signature without rescanning files.
   A lost response can be retried with the same publication identity.
+  When another device wins an empty branch, accepting its Root leaves
+  the signed sibling available for publication on its original base.
+  That stale candidate remains ineligible for local promotion.
+- `Pull` fetches refs and checks out an accepted head. `Checkout` requires
+  an exact previously fetched head. Both preserve unpublished work.
+- `Merge` reconciles one preserved conflict. `ResolveConflict` applies an
+  explicit resolution. Both stop if rebuilding the manifest would omit
+  remote bindings.
 
 `Backup` combines local snapshotting and publication. `Sync` also fetches
 the remote ref and checks local acceptance before checkout. Manual and

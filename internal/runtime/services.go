@@ -16,6 +16,7 @@ import (
 	"github.com/dewebprotocol/malt-client/bucketsync"
 	clientconfig "github.com/dewebprotocol/malt-client/internal/config"
 	"github.com/dewebprotocol/malt-client/internal/keyring"
+	"github.com/dewebprotocol/malt-client/policy"
 	gatewayclient "github.com/dewebprotocol/malt-client/transport"
 	truststore "github.com/dewebprotocol/malt-client/trust"
 	"github.com/dewebprotocol/malt-client/unixfs"
@@ -190,8 +191,16 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 	if err != nil {
 		return nil, err
 	}
+	var checkPolicy func(policy.Profile) error
 	var restoreProtected []string
 	for _, existingPlan := range allPlans {
+		// A restore preview may have no saved plan. Only bound workspaces
+		// can have queued work from a previous configuration.
+		if plan.ID == existingPlan.ID {
+			checkPolicy = func(profile policy.Profile) error {
+				return s.checkWorkspacePolicy(cfg, plan, profile)
+			}
+		}
 		for _, binding := range existingPlan.Bindings {
 			restoreProtected = append(restoreProtected, binding.Source)
 		}
@@ -206,7 +215,7 @@ func (s *Services) PlanService(cfg *clientconfig.Config, plan clientbackup.Plan)
 	)
 	service, resultErr = clientbackup.NewPlanServiceWithRelease(clientbackup.PlanServiceOptions{
 		Plan: plan, LockPath: operationLock, Keys: keys, Sync: syncer,
-		Ignore: &cfg.Workspace.Ignore, Watch: cfg.Workspace.Watch,
+		CheckPolicy: checkPolicy, Policies: cfg.Workspace.PolicyCatalog(), Ignore: &cfg.Workspace.Ignore, Watch: cfg.Workspace.Watch,
 		Filesystem: filesystem, History: history, Roots: roots,
 		Protected: protected, RestoreProtected: restoreProtected,
 	}, blocks.Close)

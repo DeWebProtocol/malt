@@ -14,6 +14,7 @@ import (
 	"github.com/dewebprotocol/malt-client/bucketsync"
 	"github.com/dewebprotocol/malt-client/internal/filelock"
 	"github.com/dewebprotocol/malt-client/nodeapi"
+	"github.com/dewebprotocol/malt-client/policy"
 	encryptedfs "github.com/dewebprotocol/malt-client/unixfs/encrypted"
 	model "github.com/dewebprotocol/malt-client/unixfs/model"
 	"github.com/dewebprotocol/malt-client/workspace"
@@ -23,6 +24,7 @@ import (
 // WorkspaceStatus distinguishes the installed or committed tree, the remote
 // tracking ref, and the local authority to install a given root.
 type WorkspaceStatus struct {
+	Policy          policy.Profile       `json:"policy"`
 	BucketID        string               `json:"bucket_id"`
 	Branch          string               `json:"branch"`
 	Base            bucketsync.Head      `json:"base"`
@@ -105,7 +107,14 @@ func (s *PlanService) lockWorkspace() (func(), error) {
 		s.mu.Unlock()
 		return nil, err
 	}
-	return func() { _ = unlock(); s.mu.Unlock() }, nil
+	release := func() { _ = unlock(); s.mu.Unlock() }
+	if s.checkPolicy != nil {
+		if err := s.checkPolicy(s.Policy()); err != nil {
+			release()
+			return nil, err
+		}
+	}
+	return release, nil
 }
 
 func (s *PlanService) indexDir() string { return s.lockPath + ".index" }
@@ -121,6 +130,7 @@ func (s *PlanService) WorkspaceStatus(ctx context.Context) (WorkspaceStatus, err
 	if err != nil {
 		return state, err
 	}
+	state.Policy = s.Policy()
 	state.BucketID, state.Branch = s.plan.BucketID, s.plan.Branch
 	state.Base, state.Remote = refs.Base, refs.Remote
 	state.Refs, state.RemoteConflicts = refs.Refs, refs.RemoteConflicts()
@@ -135,7 +145,7 @@ func (s *PlanService) WorkspaceStatus(ctx context.Context) (WorkspaceStatus, err
 	if pending != nil {
 		last = &pending.Result
 		state.Pending = pending.Result.Push.Result.Status != "branched"
-	} else if last.CheckoutPending {
+	} else {
 		// Status must compare against the installed tree even if the last
 		// sync stopped before recording its new base in plan history.
 		if err := s.resumeInstalledCheckout(last); err != nil {
@@ -188,6 +198,10 @@ func (s *PlanService) Fetch(ctx context.Context) (FetchResult, error) {
 		return FetchResult{}, err
 	}
 	defer unlock()
+	return s.fetchLocked(ctx)
+}
+
+func (s *PlanService) fetchLocked(ctx context.Context) (FetchResult, error) {
 	refs, err := s.sync.Observe(ctx)
 	if err != nil {
 		return FetchResult{}, err
@@ -218,11 +232,17 @@ func (s *PlanService) recordObservation(head bucketsync.Head, root cid.Cid) erro
 // Commit freezes the exact signed snapshot before any upload. An outstanding
 // commit is never replaced by a later working-tree scan.
 func (s *PlanService) Commit(ctx context.Context, message string) (*Result, error) {
+	if err := s.allowPublish(); err != nil {
+		return nil, err
+	}
 	return s.backup(ctx, message, localCommit)
 }
 
 // Push rechecks local rules but can only replay the frozen request.
 func (s *PlanService) Push(ctx context.Context) (*Result, error) {
+	if err := s.allowPublish(); err != nil {
+		return nil, err
+	}
 	unlock, err := s.lockWorkspace()
 	if err != nil {
 		return nil, err
@@ -236,18 +256,22 @@ func (s *PlanService) Push(ctx context.Context) (*Result, error) {
 		return nil, fmt.Errorf("no local commit to push")
 	}
 	result, err := s.retryPending(ctx, *pending)
+	s.trackPublication(result)
+	return result, err
+}
+
+func (s *PlanService) trackPublication(result *Result) {
 	if result != nil && result.Push.Observed != nil {
 		if observeErr := s.recordTrackingHead(result.Push.Observed.Remote); observeErr != nil {
 			result.Push.FetchError = observeErr.Error()
 		}
 	}
-	return result, err
 }
 
 // Event silence is a hint to skip a no-op poll, never permission to mutate
 // files. A changed ref goes through the regular scan and checkout path.
 func (s *PlanService) pollUnchanged(ctx context.Context) (*Result, error) {
-	for _, path := range []string{s.syncTransactionPath(), s.restoreTransactionPath()} {
+	for _, path := range []string{s.syncTransactionPath(), s.syncTransactionPath() + ".installed", s.restoreTransactionPath()} {
 		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}

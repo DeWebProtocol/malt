@@ -292,6 +292,15 @@ func (s *Service) RestorePending(stash Stash) (Stash, error) {
 	if stash.CreatedAt.IsZero() {
 		return Stash{}, fmt.Errorf("restored Bucket stash creation time is missing")
 	}
+	if signed := stash.SignedCommit; signed != nil {
+		req, err := stash.request(s.branch, "")
+		if err != nil {
+			return Stash{}, err
+		}
+		if err := nodeapi.VerifyApplyCommit(s.bucketID, signed.Author, req, *signed); err != nil {
+			return Stash{}, fmt.Errorf("invalid frozen commit: %w", err)
+		}
+	}
 	var result Stash
 	if err := s.withState(true, func() error {
 		workspace := s.workspace()
@@ -311,6 +320,10 @@ func (s *Service) RestorePending(stash Stash) (Stash, error) {
 			}
 		}
 		stash.UpdatedAt = time.Now().UTC()
+		if stash.SignedCommit != nil {
+			// A hint for local signing only. Publication checks the live account.
+			workspace.SigningAuthor = stash.SignedCommit.Author
+		}
 		workspace.Stashes = append(workspace.Stashes, stash)
 		workspace.UpdatedAt = stash.UpdatedAt
 		s.state.Workspaces[s.stateKey] = workspace
@@ -323,6 +336,11 @@ func (s *Service) RestorePending(stash Stash) (Stash, error) {
 }
 
 func sameFrozenStash(existing, restored Stash) bool {
+	if existing.SignedCommit != nil || restored.SignedCommit != nil {
+		if existing.SignedCommit == nil || restored.SignedCommit == nil || existing.SignedCommit.ID != restored.SignedCommit.ID {
+			return false
+		}
+	}
 	return existing.ID == restored.ID &&
 		existing.PushID == restored.PushID &&
 		existing.CandidateRoot == restored.CandidateRoot &&
@@ -388,16 +406,10 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 		return PushOutcome{}, err
 	}
 
-	request := nodeapi.ApplyRequest{
-		OperationID: stash.PushID, Branch: s.branch, BaseCommit: stash.Base.CommitID, BaseRoot: stash.Base.Root,
-		CandidateRoot: stash.CandidateRoot, BaseRevision: stash.Base.Revision,
-		ChangeSetCID: stash.ChangeSetCID, Message: stash.Message,
-	}
-	request, err := nodeapi.NormalizeApplyRequest(s.branch, request)
+	request, err := stash.request(s.branch, "")
 	if err != nil {
 		return PushOutcome{}, err
 	}
-	request.SignedCommit = stash.SignedCommit
 	// Persist the envelope before the external effect. If two processes sign
 	// concurrently, both send the first signed object committed under the lock.
 	if signer, ok := s.remote.(interface {

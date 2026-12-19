@@ -18,6 +18,7 @@ import (
 	clientbackup "github.com/dewebprotocol/malt-client/application/backup"
 	"github.com/dewebprotocol/malt-client/internal/bucketbranch"
 	localruntime "github.com/dewebprotocol/malt-client/internal/runtime"
+	"github.com/dewebprotocol/malt-client/policy"
 	gatewayclient "github.com/dewebprotocol/malt-client/transport"
 	"github.com/dewebprotocol/malt-client/workspace"
 	cid "github.com/ipfs/go-cid"
@@ -530,6 +531,8 @@ func normalizeCLIPlanBranch(value string) (string, error) {
 }
 
 type scheduledAttempt struct {
+	profile       policy.Profile
+	nextRefresh   time.Time
 	revision      time.Time
 	next          time.Time
 	failed        bool
@@ -547,6 +550,11 @@ func (a *scheduledAttempt) close() {
 // defeat the scheduler's persisted retry backoff or its in-memory error delay.
 func (a *scheduledAttempt) due(now time.Time) bool {
 	return !now.Before(a.next) || (!a.failed && (a.remoteChanged || a.watch.Changed()))
+}
+
+// Read-only discovery can continue during backoff without retrying a write.
+func (a *scheduledAttempt) refreshDue(now time.Time) bool {
+	return a.failed && a.profile.Observes() && (a.remoteChanged || !now.Before(a.nextRefresh))
 }
 
 func runConfiguredPlanScheduler(ctx context.Context, runner clientbackup.PlanRunner) {
@@ -585,13 +593,23 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 		return
 	}
 	enabled := make(map[string]time.Time, len(plans))
+	profiles := make(map[string]policy.Profile, len(plans))
 	for _, plan := range plans {
-		if plan.Enabled && plan.Every > 0 {
-			enabled[plan.ID] = plan.UpdatedAt
+		if !plan.Scheduled() {
+			continue
 		}
+		profile, err := plan.ResolvePolicy(cfg.Workspace.PolicyCatalog())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "malt daemon: policy for plan %s: %v\n", plan.Name, err)
+			continue
+		}
+		if !profile.Automatic() {
+			continue
+		}
+		enabled[plan.ID], profiles[plan.ID] = plan.UpdatedAt, profile
 	}
 	for id, attempt := range nextAttempt {
-		if revision, ok := enabled[id]; !ok || !revision.Equal(attempt.revision) {
+		if revision, ok := enabled[id]; !ok || !revision.Equal(attempt.revision) || profiles[id] != attempt.profile {
 			attempt.close()
 			delete(nextAttempt, id)
 		}
@@ -604,10 +622,11 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 		if _, ok := enabled[plan.ID]; !ok {
 			continue
 		}
+		profile := profiles[plan.ID]
 		attempt := nextAttempt[plan.ID]
 		if attempt == nil {
-			attempt = &scheduledAttempt{revision: plan.UpdatedAt}
-			if plan.Watch {
+			attempt = &scheduledAttempt{revision: plan.UpdatedAt, profile: profile}
+			if profile.WatchesFiles() {
 				roots := make([]string, len(plan.Bindings))
 				for i, b := range plan.Bindings {
 					roots[i] = b.Source
@@ -616,17 +635,17 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 			}
 			nextAttempt[plan.ID] = attempt
 		}
-		if plan.Watch {
+		if profile.Fetch == "subscribe" {
 			if !attempt.refs.Matches(cfg) {
 				attempt.refs.Close()
 				attempt.refs = localruntime.WatchPlanRefs(ctx, cfg, plan)
 			}
-			if !attempt.failed && attempt.refs.Take() {
+			if attempt.refs.Take() {
 				attempt.remoteChanged = true
 			}
 		}
 		now := time.Now().UTC()
-		if !attempt.due(now) {
+		if !attempt.due(now) && !attempt.refreshDue(now) {
 			continue
 		}
 		history, err := clientbackup.NewHistory(planHistoryPath(cfg, plan.ID))
@@ -643,13 +662,24 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 		}
 		state := states[plan.ID]
 		attempt.failed = state.FailureCount > 0 && !state.LastAttemptAt.Before(plan.UpdatedAt)
-		attempt.next = clientbackup.NextScheduledAttempt(plan, state)
+		attempt.next = clientbackup.NextScheduledAttempt(plan, state, profile)
+		event := policy.Event{Timer: !now.Before(attempt.next), Local: attempt.watch.Changed(), Remote: attempt.remoteChanged}
 		if !attempt.due(now) {
-			continue
+			if !attempt.refreshDue(now) {
+				continue
+			}
+			event.TrackingOnly = true
 		}
 		attempt.remoteChanged = false
+		attempt.nextRefresh = now.Add(min(profile.Period(), 30*time.Second))
+		if event.TrackingOnly {
+			if _, err := clientbackup.RunScheduledPlan(ctx, runner, history, plan, state, profile, event); err != nil {
+				fmt.Fprintf(os.Stderr, "malt daemon: refresh refs for %s: %v\n", plan.Name, err)
+			}
+			continue
+		}
 		runCtx, finish := attempt.watch.Begin(ctx, now)
-		next, err := clientbackup.RunScheduledPlan(runCtx, runner, history, plan, state)
+		next, err := clientbackup.RunScheduledPlan(runCtx, runner, history, plan, state, profile, event)
 		finish(err == nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "malt daemon: scheduled plan %s failed: %v\n", plan.Name, err)

@@ -707,7 +707,7 @@ func finalizeCommittedInstall(journalPath string, transaction installTransaction
 	if err := removeInstallStaging(transaction.Entries); err != nil {
 		return err
 	}
-	if len(transaction.Entries) == 1 && transaction.Entries[0].Completion != nil {
+	if len(transaction.Entries) > 0 && transaction.Entries[0].Completion != nil {
 		// Preserve the exact installed index across the gap between filesystem
 		// commit and the workspace/history writes, including startup recovery.
 		if err := os.Rename(journalPath, journalPath+".installed"); err != nil {

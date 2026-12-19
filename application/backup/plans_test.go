@@ -182,21 +182,21 @@ func TestPlanStoreUsesBranchesAsIndependentRestoreUnits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if scheduled.Every != 30*time.Minute || !scheduled.Enabled || scheduled.Watch {
+	if scheduled.Every != 30*time.Minute || !scheduled.Enabled || scheduled.Profile != "backup" {
 		t.Fatalf("scheduled plan = %#v", scheduled)
 	}
-	if _, err := reopened.SetSchedule(branchPlan.ID, Schedule{Every: time.Second, Enabled: true, Watch: true}); err == nil {
+	if _, err := reopened.SetSchedule(branchPlan.ID, Schedule{Every: time.Second, Enabled: true, Profile: "sync-drive"}); err == nil {
 		t.Fatal("accepted watch faster than the daemon tick")
 	}
-	if _, err := reopened.SetSchedule(branchPlan.ID, Schedule{Every: time.Minute, Enabled: true, Watch: true}); err != nil {
+	if _, err := reopened.SetSchedule(branchPlan.ID, Schedule{Every: time.Minute, Enabled: true, Profile: "sync-drive"}); err != nil {
 		t.Fatal(err)
 	}
 	watched, err := reopened.Get(branchPlan.ID)
-	if err != nil || !watched.Watch || watched.Every != time.Minute || !watched.Enabled {
+	if err != nil || watched.Profile != "sync-drive" || watched.Every != time.Minute || !watched.Enabled {
 		t.Fatalf("watched plan = %#v, err %v", watched, err)
 	}
 	removed, err := reopened.ClearSchedule(branchPlan.ID)
-	if err != nil || removed.Watch || removed.Enabled || removed.Every > 0 {
+	if err != nil || removed.Profile != "sync-drive" || removed.Enabled || removed.Every > 0 {
 		t.Fatalf("removed watch = %#v, err %v", removed, err)
 	}
 }
