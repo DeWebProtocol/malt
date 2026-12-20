@@ -1,4 +1,4 @@
-package localapi
+package localapi_test
 
 import (
 	"context"
@@ -11,13 +11,23 @@ import (
 
 	filesystemmount "github.com/dewebprotocol/malt-client/filesystem/mount"
 	clientdaemon "github.com/dewebprotocol/malt-client/internal/daemon"
+	"github.com/dewebprotocol/malt-client/localapi"
 	truststore "github.com/dewebprotocol/malt-client/trust"
 	cid "github.com/ipfs/go-cid"
 )
 
+// Run the same client and handlers without relying on a loopback TCP listener.
+type inProcessDaemon struct{ http.Handler }
+
+func (d inProcessDaemon) Do(r *http.Request) (*http.Response, error) {
+	response := httptest.NewRecorder()
+	d.ServeHTTP(response, r)
+	return response.Result(), nil
+}
+
 func TestMountLifecycleClientParity(t *testing.T) {
 	spec := filesystemmount.Spec{
-		ID: "docs", DatasetID: "bucket-one", Branch: "main", Mountpoint: "/mnt/docs", TrustAlias: "docs",
+		ID: "docs", DatasetID: "bucket-one", Branch: "main", Mountpoint: t.TempDir(), TrustAlias: "docs",
 		CachePolicy: filesystemmount.CacheVerified, WritePolicy: filesystemmount.WriteReadOnly,
 		ConflictPolicy: filesystemmount.ConflictFailReadOnly,
 	}
@@ -36,9 +46,7 @@ func TestMountLifecycleClientParity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(daemon.Handler())
-	defer server.Close()
-	client, err := New(Options{HTTPClient: server.Client(), BaseURL: server.URL})
+	client, err := localapi.New(localapi.Options{HTTPClient: inProcessDaemon{daemon.Handler()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,20 +67,19 @@ func TestMountLifecycleClientParity(t *testing.T) {
 }
 
 func TestClientPreservesStructuredLocalAPIError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "mount identity is already bound differently"})
-	}))
-	defer server.Close()
-	client, err := New(Options{HTTPClient: server.Client(), BaseURL: server.URL})
+	})
+	client, err := localapi.New(localapi.Options{HTTPClient: inProcessDaemon{handler}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	validSpec := filesystemmount.Spec{
-		ID: "docs", DatasetID: "bucket", Branch: "main", Mountpoint: "/mnt/docs", TrustAlias: "docs",
+		ID: "docs", DatasetID: "bucket", Branch: "main", Mountpoint: t.TempDir(), TrustAlias: "docs",
 	}
 	_, err = client.Mount(t.Context(), validSpec)
-	var apiError *Error
+	var apiError *localapi.Error
 	if !errors.As(err, &apiError) || apiError.StatusCode != http.StatusConflict {
 		t.Fatalf("Mount error=%v", err)
 	}
@@ -98,7 +105,7 @@ func TestClientRejectsAmbiguousBaseURL(t *testing.T) {
 		"http://example.test?route=wrong",
 		"http://example.test#wrong",
 	} {
-		if _, err := New(Options{HTTPClient: http.DefaultClient, BaseURL: baseURL}); err == nil {
+		if _, err := localapi.New(localapi.Options{HTTPClient: http.DefaultClient, BaseURL: baseURL}); err == nil {
 			t.Fatalf("New accepted ambiguous base URL %q", baseURL)
 		}
 	}
@@ -106,7 +113,7 @@ func TestClientRejectsAmbiguousBaseURL(t *testing.T) {
 
 func TestClientRejectsInvalidSuccessfulMountResponses(t *testing.T) {
 	spec := filesystemmount.Spec{
-		ID: "docs", DatasetID: "bucket", Branch: "main", Mountpoint: "/mnt/docs", TrustAlias: "docs",
+		ID: "docs", DatasetID: "bucket", Branch: "main", Mountpoint: t.TempDir(), TrustAlias: "docs",
 	}
 	normalized, err := filesystemmount.NormalizeSpec(spec)
 	if err != nil {
@@ -140,13 +147,12 @@ func TestClientRejectsInvalidSuccessfulMountResponses(t *testing.T) {
 		}()},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusCreated)
 				_ = json.NewEncoder(w).Encode(test.body)
-			}))
-			defer server.Close()
-			client, err := New(Options{HTTPClient: server.Client(), BaseURL: server.URL})
+			})
+			client, err := localapi.New(localapi.Options{HTTPClient: inProcessDaemon{handler}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -160,7 +166,7 @@ func TestClientRejectsInvalidSuccessfulMountResponses(t *testing.T) {
 func TestClientRejectsInvalidSuccessfulListResponses(t *testing.T) {
 	root := localAPITestCID(t).String()
 	spec, err := filesystemmount.NormalizeSpec(filesystemmount.Spec{
-		ID: "docs", DatasetID: "bucket", Branch: "main", Mountpoint: "/mnt/docs", TrustAlias: "docs",
+		ID: "docs", DatasetID: "bucket", Branch: "main", Mountpoint: t.TempDir(), TrustAlias: "docs",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -177,12 +183,11 @@ func TestClientRejectsInvalidSuccessfulListResponses(t *testing.T) {
 		{name: "duplicate identity", body: map[string]any{"mounts": []filesystemmount.Status{valid, valid}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(test.body)
-			}))
-			defer server.Close()
-			client, err := New(Options{HTTPClient: server.Client(), BaseURL: server.URL})
+			})
+			client, err := localapi.New(localapi.Options{HTTPClient: inProcessDaemon{handler}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -194,12 +199,11 @@ func TestClientRejectsInvalidSuccessfulListResponses(t *testing.T) {
 }
 
 func TestClientRejectsOversizedResponse(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(make([]byte, (4<<20)+1))
-	}))
-	defer server.Close()
-	client, err := New(Options{HTTPClient: server.Client(), BaseURL: server.URL})
+	})
+	client, err := localapi.New(localapi.Options{HTTPClient: inProcessDaemon{handler}})
 	if err != nil {
 		t.Fatal(err)
 	}

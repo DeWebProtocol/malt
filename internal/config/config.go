@@ -13,6 +13,7 @@ import (
 	"github.com/dewebprotocol/malt-client/internal/durablefile"
 	"github.com/dewebprotocol/malt-client/internal/securefile"
 	"github.com/dewebprotocol/malt-client/internal/strictjson"
+	"github.com/dewebprotocol/malt-client/policy"
 	"github.com/dewebprotocol/malt-client/workspace"
 )
 
@@ -50,7 +51,17 @@ type GatewayConfig struct {
 	Bucket         string `json:"bucket,omitempty"`
 }
 
+// PolicyCatalog includes the device timing fallback in the resolved profile.
+func (w WorkspaceConfig) PolicyCatalog() policy.Catalog {
+	c := w.Sync
+	if c.Defaults.Debounce == "" {
+		c.Defaults.Debounce = w.Watch.Debounce
+	}
+	return c
+}
+
 type WorkspaceConfig struct {
+	Sync      policy.Catalog         `json:"sync,omitzero"`
 	Ignore    workspace.IgnoreConfig `json:"ignore"`
 	Watch     workspace.WatchConfig  `json:"watch"`
 	StatePath string                 `json:"state_path"`
@@ -299,6 +310,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("workspace.ignore.global_file must be an absolute file path or start with ~/")
 	}
 	c.Workspace.Ignore.GlobalFile = filepath.Clean(path)
+	if err := c.Workspace.Sync.Validate(); err != nil {
+		return fmt.Errorf("workspace.sync: %w", err)
+	}
 	if err := c.Workspace.Watch.Validate(); err != nil {
 		return err
 	}

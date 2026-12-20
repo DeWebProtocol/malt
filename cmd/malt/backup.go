@@ -10,6 +10,7 @@ import (
 	clientconfig "github.com/dewebprotocol/malt-client/internal/config"
 	"github.com/dewebprotocol/malt-client/internal/keyring"
 	localruntime "github.com/dewebprotocol/malt-client/internal/runtime"
+	"github.com/dewebprotocol/malt-client/policy"
 	gatewayclient "github.com/dewebprotocol/malt-client/transport"
 	"github.com/spf13/cobra"
 )
@@ -100,19 +101,27 @@ var backupScheduleSetCmd = &cobra.Command{
 	Short: "Configure automatic backup for an existing plan",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		every, err := time.ParseDuration(scheduleEvery)
-		if scheduleWatch && !cmd.Flags().Changed("every") {
-			every = 30 * time.Second
-		}
-		if err != nil {
-			return fmt.Errorf("invalid backup interval: %w", err)
-		}
-		store, err := configuredPlanStore()
+		cfg, err := loadRuntimeConfig()
 		if err != nil {
 			return err
 		}
+		var every time.Duration
+		if cmd.Flags().Changed("every") {
+			every, err = time.ParseDuration(scheduleEvery)
+			if err != nil || every <= 0 {
+				return fmt.Errorf("invalid backup interval %q", scheduleEvery)
+			}
+		}
+		store, err := clientbackup.OpenPlanStore(cfg.Backup.PlansPath)
+		if err != nil {
+			return err
+		}
+		var profile string
+		if scheduleWatch {
+			profile = policy.SyncDrive
+		}
 		plan, err := store.SetSchedule(args[0], clientbackup.Schedule{
-			Every: every, Enabled: scheduleEnabled, Message: scheduleMessage, Watch: scheduleWatch,
+			Every: every, Enabled: scheduleEnabled, Message: scheduleMessage, Profile: profile, Catalog: cfg.Workspace.Sync,
 		})
 		if err != nil {
 			return err
@@ -185,7 +194,7 @@ func init() {
 	restoreCmd.Flags().StringVar(&restoreBucket, "bucket", "", "Discover and restore a complete remote Bucket branch")
 	restoreCmd.Flags().StringVar(&restoreBranch, "branch", "main", "Bucket branch used with --bucket")
 	restoreCmd.Flags().BoolVarP(&restoreYes, "yes", "y", false, "Confirm replacement of an existing safe destination")
-	backupScheduleSetCmd.Flags().StringVar(&scheduleEvery, "every", "24h", "Backup interval (for example 30m or 24h)")
+	backupScheduleSetCmd.Flags().StringVar(&scheduleEvery, "every", "", "Override the workspace interval (minimum 5s, default 24h for backup)")
 	backupScheduleSetCmd.Flags().StringVarP(&scheduleMessage, "message", "m", "", "Bucket commit message")
 	backupScheduleSetCmd.Flags().BoolVar(&scheduleWatch, "watch", false, "Watch local files and the remote branch for changes (default 30s, minimum 5s). Only accepted Roots may be installed")
 	backupScheduleSetCmd.Flags().BoolVar(&scheduleEnabled, "enabled", true, "Enable the plan")

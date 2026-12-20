@@ -62,13 +62,16 @@ type ApplyRequest struct {
 }
 
 type ApplyResult struct {
-	Status    string        `json:"status"`
-	Head      ObservedHead  `json:"head"`
-	Candidate Commit        `json:"candidate"`
-	Commit    Commit        `json:"commit"`
-	Branch    *ObservedHead `json:"branch,omitempty"`
-	MergeBase string        `json:"merge_base,omitempty"`
-	Conflicts []Conflict    `json:"conflicts,omitempty"`
+	// BucketHead is an optional, independently validated observation. It is
+	// never part of the durable receipt and may change on idempotent replay.
+	BucketHead *RefSnapshot  `json:"bucket_head,omitempty"`
+	Status     string        `json:"status"`
+	Head       ObservedHead  `json:"head"`
+	Candidate  Commit        `json:"candidate"`
+	Commit     Commit        `json:"commit"`
+	Branch     *ObservedHead `json:"branch,omitempty"`
+	MergeBase  string        `json:"merge_base,omitempty"`
+	Conflicts  []Conflict    `json:"conflicts,omitempty"`
 }
 
 // NormalizeBranch returns an idempotent selector, retaining the heads/

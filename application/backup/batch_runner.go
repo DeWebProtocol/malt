@@ -4,8 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/dewebprotocol/malt-client/policy"
 )
 
 // PlanCatalog is the narrow persisted-plan capability required by BatchRunner.
@@ -18,6 +21,10 @@ type PlanCatalog interface {
 
 // PlanOperations is one configured plan's reusable application service.
 type PlanOperations interface {
+	Policy() policy.Profile
+	Fetch(context.Context) (FetchResult, error)
+	Pull(context.Context) (*Result, error)
+	ScheduledCommit(context.Context, string) (*Result, error)
 	Backup(context.Context, string) (*Result, error)
 	SyncWithOptions(context.Context, string, SyncOptions) (*Result, error)
 }
@@ -76,6 +83,19 @@ func (r *BatchRunner) run(ctx context.Context, operation string, request PlanReq
 	if err != nil {
 		return nil, err
 	}
+	// Reject an incomplete confirmation before touching any workspace.
+	// Falling back to ordinary sync could publish unrelated edits.
+	if request.ExpectedConflicts != nil {
+		if operation != "sync" || request.MergeConflicts || !request.ScheduledRevision.IsZero() ||
+			len(request.Plans) == 0 || len(request.ExpectedConflicts) != len(plans) {
+			return nil, fmt.Errorf("conflict confirmations require an explicit matching list of sync plans")
+		}
+		for _, plan := range plans {
+			if strings.TrimSpace(request.ExpectedConflicts[plan.ID]) == "" {
+				return nil, fmt.Errorf("missing conflict confirmation for plan %s", plan.ID)
+			}
+		}
+	}
 	result := &BatchResult{Operation: operation, Runs: make([]PlanRun, 0, len(plans))}
 	var causes []error
 	for _, plan := range plans {
@@ -85,7 +105,7 @@ func (r *BatchRunner) run(ctx context.Context, operation string, request PlanReq
 			break
 		}
 		scheduled := !request.ScheduledRevision.IsZero()
-		if scheduled && (!plan.Enabled || plan.Every <= 0 || !plan.UpdatedAt.Equal(request.ScheduledRevision) || plan.Watch != (operation == "sync")) {
+		if scheduled && (!plan.Scheduled() || !plan.UpdatedAt.Equal(request.ScheduledRevision)) {
 			return nil, fmt.Errorf("schedule for %s changed while waiting to run", plan.Name)
 		}
 		service, err := environment.PlanService(plan)
@@ -101,10 +121,12 @@ func (r *BatchRunner) run(ctx context.Context, operation string, request PlanReq
 			continue
 		}
 		var run *Result
-		if operation == "sync" {
+		if scheduled {
+			run, err = runPolicy(ctx, service, plan, request)
+		} else if operation == "sync" {
 			run, err = service.SyncWithOptions(ctx, request.Message, SyncOptions{
-				MergeConflicts: request.MergeConflicts,
-				Watch:          scheduled,
+				MergeConflicts:   request.MergeConflicts,
+				ExpectedConflict: request.ExpectedConflicts[plan.ID],
 			})
 		} else {
 			run, err = service.Backup(ctx, request.Message)
@@ -173,7 +195,8 @@ func newPlanFailure(plan Plan, err error) PlanFailure {
 		if conflictErr.Push.Result.Branch != nil {
 			failure.ConflictBranch = conflictErr.Push.Result.Branch.Name
 		}
-		failure.MergeAvailable = true
+		failure.ConflictVersion = conflictErr.ConflictVersion
+		failure.MergeAvailable = failure.ConflictVersion != ""
 	}
 	var mergeErr *ManualMergeError
 	if errors.As(err, &mergeErr) {
@@ -185,3 +208,36 @@ func newPlanFailure(plan Plan, err error) PlanFailure {
 }
 
 var _ PlanRunner = (*BatchRunner)(nil)
+
+// Re-evaluate the event on the configuration loaded under the batch lock.
+// A queued wake-up cannot change operation when an operator edits a profile.
+func runPolicy(ctx context.Context, service PlanOperations, plan Plan, request PlanRequest) (*Result, error) {
+	profile := service.Policy()
+	if profile != request.ScheduledProfile {
+		return nil, fmt.Errorf("workspace policy for %s changed while waiting to run", plan.Name)
+	}
+	action := profile.Decide(request.Event)
+	switch action {
+	case policy.Fetch:
+		_, err := service.Fetch(ctx)
+		return nil, err
+	case policy.Pull:
+		return service.Pull(ctx)
+	case policy.Sync:
+		return service.SyncWithOptions(ctx, request.Message, SyncOptions{Watch: true})
+	case policy.Commit, policy.Publish:
+		run := service.Backup
+		if action == policy.Commit {
+			run = service.ScheduledCommit
+		}
+		result, err := run(ctx, request.Message)
+		// A local commit or a no-op backup has no receipt to refresh refs.
+		if profile.Observes() && (result == nil || result.Push.Result.Status == "") && ctx.Err() == nil {
+			_, fetchErr := service.Fetch(ctx)
+			err = errors.Join(err, fetchErr)
+		}
+		return result, err
+	default:
+		return nil, fmt.Errorf("no automatic operation for profile %q", profile.Name)
+	}
+}

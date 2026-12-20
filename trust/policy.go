@@ -14,6 +14,8 @@ type Policy interface {
 	GetState(string) (RootState, error)
 	Trust(string, string, string, string, string) (RootState, error)
 	AddCandidate(string, string, string, string) (RootState, error)
+	RecordPublication(alias, source string, publication Publication) error
+	ReleasePublication(alias, source string, publication Publication) error
 	AcceptCandidate(string, string, string) (RootState, error)
 	ObserveHead(string, ObservedHead) (RootState, error)
 	AcceptObserved(string, string, string, string, string) (RootState, error)

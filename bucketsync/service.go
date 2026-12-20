@@ -64,19 +64,25 @@ type Stash struct {
 }
 
 type Workspace struct {
-	SigningAuthor string    `json:"signing_author,omitempty"`
-	BucketID      string    `json:"bucket_id"`
-	Branch        string    `json:"branch"`
-	Initialized   bool      `json:"initialized"`
-	Base          Head      `json:"base"`
-	Remote        Head      `json:"remote"`
-	Stashes       []Stash   `json:"stashes,omitempty"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	SigningAuthor string               `json:"signing_author,omitempty"`
+	BucketID      string               `json:"bucket_id"`
+	Branch        string               `json:"branch"`
+	Initialized   bool                 `json:"initialized"`
+	Base          Head                 `json:"base"`
+	Remote        Head                 `json:"remote"`
+	Refs          *nodeapi.RefSnapshot `json:"refs,omitempty"`
+	RefScope      string               `json:"ref_scope,omitempty"`
+	Stashes       []Stash              `json:"stashes,omitempty"`
+	UpdatedAt     time.Time            `json:"updated_at"`
 }
 
 type PushOutcome struct {
-	Result    nodeapi.ApplyResult `json:"result"`
-	Workspace Workspace           `json:"workspace"`
+	// Observed is set only after reconciling the current push with a full
+	// ref view. A saved result must never stand in for a fresh observation.
+	Observed   *Workspace          `json:"-"`
+	Result     nodeapi.ApplyResult `json:"result"`
+	Workspace  Workspace           `json:"workspace"`
+	FetchError string              `json:"fetch_error,omitempty"`
 }
 
 type persistedState struct {
@@ -136,6 +142,9 @@ func (s *Service) Observe(ctx context.Context) (Workspace, error) {
 }
 
 func (s *Service) pull(ctx context.Context, advance bool) (Workspace, error) {
+	if reader, ok := s.remote.(nodeapi.RefReader); ok {
+		return s.fetchRefs(ctx, reader, advance, nil)
+	}
 	head, err := s.remote.ObserveHead(ctx)
 	if err != nil {
 		return Workspace{}, err
@@ -159,6 +168,7 @@ func (s *Service) pull(ctx context.Context, advance bool) (Workspace, error) {
 			return fmt.Errorf("merge observed Bucket head: %w", err)
 		}
 		workspace.Remote = remote
+		workspace.Refs, workspace.RefScope = nil, ""
 		if advance && !hasPending(workspace.Stashes) {
 			workspace.Base, err = monotonicHead(workspace.Base, remote)
 			if err != nil {
@@ -282,6 +292,15 @@ func (s *Service) RestorePending(stash Stash) (Stash, error) {
 	if stash.CreatedAt.IsZero() {
 		return Stash{}, fmt.Errorf("restored Bucket stash creation time is missing")
 	}
+	if signed := stash.SignedCommit; signed != nil {
+		req, err := stash.request(s.branch, "")
+		if err != nil {
+			return Stash{}, err
+		}
+		if err := nodeapi.VerifyApplyCommit(s.bucketID, signed.Author, req, *signed); err != nil {
+			return Stash{}, fmt.Errorf("invalid frozen commit: %w", err)
+		}
+	}
 	var result Stash
 	if err := s.withState(true, func() error {
 		workspace := s.workspace()
@@ -301,6 +320,10 @@ func (s *Service) RestorePending(stash Stash) (Stash, error) {
 			}
 		}
 		stash.UpdatedAt = time.Now().UTC()
+		if stash.SignedCommit != nil {
+			// A hint for local signing only. Publication checks the live account.
+			workspace.SigningAuthor = stash.SignedCommit.Author
+		}
 		workspace.Stashes = append(workspace.Stashes, stash)
 		workspace.UpdatedAt = stash.UpdatedAt
 		s.state.Workspaces[s.stateKey] = workspace
@@ -313,6 +336,11 @@ func (s *Service) RestorePending(stash Stash) (Stash, error) {
 }
 
 func sameFrozenStash(existing, restored Stash) bool {
+	if existing.SignedCommit != nil || restored.SignedCommit != nil {
+		if existing.SignedCommit == nil || restored.SignedCommit == nil || existing.SignedCommit.ID != restored.SignedCommit.ID {
+			return false
+		}
+	}
 	return existing.ID == restored.ID &&
 		existing.PushID == restored.PushID &&
 		existing.CandidateRoot == restored.CandidateRoot &&
@@ -324,8 +352,9 @@ func sameFrozenStash(existing, restored Stash) bool {
 }
 
 // Push submits a previously staged candidate. It never infers a base from the
-// workspace at push time. A failed fetch or push leaves the stash pending for
-// a later retry with the same push ID.
+// workspace at push time. A failed publication leaves the stash pending for
+// a retry with the same push ID. The server compares the frozen base at
+// publication time, so a preflight read would add latency without a fence.
 func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid.Cid, message string) (PushOutcome, error) {
 	if !candidateRoot.Defined() {
 		return PushOutcome{}, fmt.Errorf("candidate root is undefined")
@@ -377,21 +406,10 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 		return PushOutcome{}, err
 	}
 
-	// The candidate and original base are already durable. Fetching cannot
-	// erase its base even when another runtime has advanced main.
-	if _, err := s.Pull(ctx); err != nil {
-		return PushOutcome{}, err
-	}
-	request := nodeapi.ApplyRequest{
-		OperationID: stash.PushID, Branch: s.branch, BaseCommit: stash.Base.CommitID, BaseRoot: stash.Base.Root,
-		CandidateRoot: stash.CandidateRoot, BaseRevision: stash.Base.Revision,
-		ChangeSetCID: stash.ChangeSetCID, Message: stash.Message,
-	}
-	request, err := nodeapi.NormalizeApplyRequest(s.branch, request)
+	request, err := stash.request(s.branch, "")
 	if err != nil {
 		return PushOutcome{}, err
 	}
-	request.SignedCommit = stash.SignedCommit
 	// Persist the envelope before the external effect. If two processes sign
 	// concurrently, both send the first signed object committed under the lock.
 	if signer, ok := s.remote.(interface {
@@ -436,6 +454,10 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 	if err := nodeapi.ValidateApplyResult(s.bucketID, request, *result); err != nil {
 		return PushOutcome{}, err
 	}
+	reader, canFetch := s.remote.(nodeapi.RefReader)
+	snapshot := result.BucketHead
+	usable := canFetch && reader.RefScope() != "" && snapshot.Validate(s.bucketID, 0) == nil && snapshot.Covers(*result)
+	var observed bool
 	var workspace Workspace
 	if err := s.withState(true, func() error {
 		current := s.workspace()
@@ -471,6 +493,13 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 				return fmt.Errorf("merge pushed Bucket base: %w", err)
 			}
 		}
+		if usable {
+			// A later observation can win the race against this response.
+			// Only reuse a view that also includes this exact publication.
+			if next, err := s.mergeRefs(current, reader.RefScope(), snapshot); err == nil && next.Refs.Covers(*result) {
+				current, observed = next, true
+			}
+		}
 		current.UpdatedAt = time.Now().UTC()
 		s.state.Workspaces[s.stateKey] = current
 		workspace = cloneWorkspace(current)
@@ -478,7 +507,22 @@ func (s *Service) Push(ctx context.Context, candidateRoot cid.Cid, changeSet cid
 	}); err != nil {
 		return PushOutcome{}, err
 	}
-	return PushOutcome{Result: *result, Workspace: workspace}, nil
+	outcome := PushOutcome{Result: *result, Workspace: workspace}
+	outcome.Result.BucketHead = nil // keep one copy in Workspace.Refs
+	if observed {
+		outcome.Observed = &workspace
+	} else if canFetch {
+		// Persist the verified receipt before attempting a fallible network read.
+		// A read failure cannot turn an acknowledged push into another write.
+		next, err := s.fetchRefs(ctx, reader, false, result)
+		if err != nil {
+			outcome.FetchError = err.Error()
+		} else {
+			outcome.Workspace = next
+			outcome.Observed = &next
+		}
+	}
+	return outcome, nil
 }
 
 func (s *Service) Status() (Workspace, error) {
@@ -541,6 +585,14 @@ func (s *Service) ResolveBranched(stashID, candidateRoot string, expected Head) 
 
 func (s *Service) workspace() Workspace {
 	value := s.state.Workspaces[s.stateKey]
+	if reader, ok := s.remote.(nodeapi.RefReader); value.Refs != nil && (!ok || reader.RefScope() != value.RefScope) {
+		// Never send a cursor obtained from another Gateway, even when its
+		// Bucket has the same name. Preserve edit and pending work fences.
+		value.Refs, value.RefScope = nil, ""
+		if !value.Initialized && len(value.Stashes) == 0 {
+			value.Remote = Head{}
+		}
+	}
 	value.BucketID = s.bucketID
 	value.Branch = s.branch
 	return value
@@ -606,6 +658,14 @@ func (s *Service) reload() error {
 		}
 		if err := validateHead(workspace.Remote); err != nil {
 			return fmt.Errorf("Bucket %s remote: %w", id, err)
+		}
+		if workspace.Refs != nil {
+			if err := workspace.Refs.Validate(workspace.BucketID, 0); err != nil {
+				return fmt.Errorf("Bucket %s refs: %w", id, err)
+			}
+			if _, err := workspace.Refs.Head(branch); err != nil {
+				return fmt.Errorf("Bucket %s refs: %w", id, err)
+			}
 		}
 		for _, stash := range workspace.Stashes {
 			if stash.ID == "" || stash.PushID == "" || (stash.Status != "pending" && stash.Status != "branched") {
@@ -752,6 +812,11 @@ func conflictsFromRemote(values []nodeapi.Conflict) []Conflict {
 }
 
 func cloneWorkspace(value Workspace) Workspace {
+	if value.Refs != nil {
+		refs := *value.Refs
+		refs.Branches = append([]nodeapi.ObservedHead(nil), refs.Branches...)
+		value.Refs = &refs
+	}
 	value.Stashes = append([]Stash(nil), value.Stashes...)
 	for i := range value.Stashes {
 		if signed := value.Stashes[i].SignedCommit; signed != nil {

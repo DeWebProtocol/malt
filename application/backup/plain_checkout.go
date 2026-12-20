@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -10,6 +11,69 @@ import (
 	"github.com/dewebprotocol/malt-client/workspace"
 	cid "github.com/ipfs/go-cid"
 )
+
+// The server merged the published snapshot, not any edits made afterwards.
+// Compare the frozen index with both the live tree and the verified incoming
+// tree. Keep the incoming index intact so later local edits remain dirty.
+func (s *PlanService) planMergedCheckout(ctx context.Context, base, incoming workspace.Index, entries []installTransactionEntry) error {
+	if !s.plan.Plain() || len(entries) != 1 || len(s.plan.Bindings) != 1 {
+		return fmt.Errorf("server merge requires a single UnixFS workspace")
+	}
+	id := s.plan.Bindings[0].ID
+	if base[id] == nil || incoming[id] == nil {
+		return fmt.Errorf("missing workspace index for server merge")
+	}
+	view, err := s.inspect(ctx, base)
+	if err != nil {
+		return err
+	}
+	fingerprints, local, err := s.scan(ctx, view)
+	if err != nil {
+		return err
+	}
+	if err := s.recheckSelection(ctx, base, view); err != nil {
+		return err
+	}
+	entries[0].ExpectedFingerprint = fingerprints[id]
+	remoteChanges := make(map[string]bool)
+	for _, change := range base.Diff(incoming, true) {
+		remoteChanges[change.Path] = true
+	}
+	for _, change := range base.Diff(local, true) {
+		if remoteChanges[change.Path] {
+			a, aOK := local[id][change.Path]
+			b, bOK := incoming[id][change.Path]
+			if aOK != bOK || a.Mode.Type() != b.Mode.Type() || a.CID != b.CID || a.Size != b.Size {
+				return fmt.Errorf("%w: edits after push overlap the server merge at %q, preserve the local edits and compare with a separate restore", ErrBackupConflict, change.Path)
+			}
+			continue
+		}
+		entries[0].keepLocal = append(entries[0].keepLocal, filepath.FromSlash(change.Path))
+	}
+	return nil
+}
+
+// Retained paths stay in place. Reject a directory deletion or type change
+// on one side that would drop a changed descendant on the other.
+func preserveLocalEdits(before, after map[string]*treeNode, paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	for _, path := range paths {
+		if node := before[path]; node != nil {
+			after[path] = node
+		} else {
+			delete(after, path)
+		}
+	}
+	for path := range after {
+		parent := filepath.Dir(path)
+		if parent != "." && (after[parent] == nil || after[parent].Kind != "dir") {
+			return fmt.Errorf("%w: server merge and local edits disagree about directory %q", ErrBackupConflict, parent)
+		}
+	}
+	return nil
+}
 
 // Only sync may consult the live workspace. Restores, historical archives
 // and manual merge inputs have no implicit dependency on a local directory.

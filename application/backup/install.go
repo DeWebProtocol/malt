@@ -41,22 +41,24 @@ type installTransaction struct {
 }
 
 type installTransactionEntry struct {
-	fingerprintOmitted   map[string]bool // working-tree projection before checkout
-	omitted              map[string]bool // planning only, recovery uses the recorded delta
-	Plain                bool            `json:"-"` // affects planning only, never replay
-	Name                 string          `json:"name"`
-	Destination          string          `json:"destination"`
-	Staging              string          `json:"staging"`
-	Next                 string          `json:"next"`
-	Rollback             string          `json:"rollback"`
-	ParentPin            string          `json:"parent_pin"`
-	ParentToken          string          `json:"parent_token"`
-	ExpectedFingerprint  string          `json:"expected_fingerprint,omitempty"`
-	OriginalFingerprint  string          `json:"original_fingerprint,omitempty"`
-	InstalledFingerprint string          `json:"installed_fingerprint"`
-	HadCurrent           bool            `json:"had_current"`
-	Phase                string          `json:"phase"`
-	Checkout             *checkoutDelta  `json:"checkout,omitempty"`
+	Completion           *checkoutCompletion `json:"completion,omitempty"`
+	keepLocal            []string            // post-publication edits, checkout planning only
+	fingerprintOmitted   map[string]bool     // working-tree projection before checkout
+	omitted              map[string]bool     // planning only, recovery uses the recorded delta
+	Plain                bool                `json:"-"` // affects planning only, never replay
+	Name                 string              `json:"name"`
+	Destination          string              `json:"destination"`
+	Staging              string              `json:"staging"`
+	Next                 string              `json:"next"`
+	Rollback             string              `json:"rollback"`
+	ParentPin            string              `json:"parent_pin"`
+	ParentToken          string              `json:"parent_token"`
+	ExpectedFingerprint  string              `json:"expected_fingerprint,omitempty"`
+	OriginalFingerprint  string              `json:"original_fingerprint,omitempty"`
+	InstalledFingerprint string              `json:"installed_fingerprint"`
+	HadCurrent           bool                `json:"had_current"`
+	Phase                string              `json:"phase"`
+	Checkout             *checkoutDelta      `json:"checkout,omitempty"`
 }
 
 type installRoot struct {
@@ -705,7 +707,16 @@ func finalizeCommittedInstall(journalPath string, transaction installTransaction
 	if err := removeInstallStaging(transaction.Entries); err != nil {
 		return err
 	}
-	if err := removeInstallTransaction(journalPath); err != nil {
+	if len(transaction.Entries) > 0 && transaction.Entries[0].Completion != nil {
+		// Preserve the exact installed index across the gap between filesystem
+		// commit and the workspace/history writes, including startup recovery.
+		if err := os.Rename(journalPath, journalPath+".installed"); err != nil {
+			return err
+		}
+		if err := durablefile.SyncParent(journalPath); err != nil {
+			return err
+		}
+	} else if err := removeInstallTransaction(journalPath); err != nil {
 		return err
 	}
 	return removeInstallPins(transaction.Entries)

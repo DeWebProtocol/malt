@@ -86,10 +86,10 @@ func TestBackupBindRequiresRestoreForNonemptyBranch(t *testing.T) {
 					body = main
 				case "GET /v1/buckets/docs/branches":
 					refs := main
-					if !tc.create {
+					if !tc.create || created > 0 {
 						refs += "," + explicit
 					}
-					body = `{"branches":[` + refs + `]}`
+					body = `{"revision":3,"default_branch":"main","branches":[` + refs + `]}`
 				case "POST /v1/buckets/docs/branches":
 					created++
 					body = explicit
@@ -119,7 +119,8 @@ func TestBackupBindRequiresRestoreForNonemptyBranch(t *testing.T) {
 						t.Fatal(e)
 					}
 					refs, e := ws.Status()
-					if e != nil || !refs.Initialized || refs.Base != (bucketsync.Head{}) {
+					if e != nil || !refs.Initialized || refs.Base != (bucketsync.Head{}) ||
+						refs.Refs == nil || refs.Refs.Revision != 3 || len(refs.Refs.Branches) != 2 {
 						t.Fatalf("missing empty edit base: %+v, %v", refs, e)
 					}
 				}

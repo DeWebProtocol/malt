@@ -6,17 +6,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/dewebprotocol/malt-client/bucketsync"
-	encryptedfs "github.com/dewebprotocol/malt-client/unixfs/encrypted"
+	"github.com/dewebprotocol/malt-client/policy"
 	idx "github.com/dewebprotocol/malt-client/workspace"
 	cid "github.com/ipfs/go-cid"
 )
 
 type SyncOptions struct {
-	MergeConflicts bool
-	Watch          bool
+	MergeConflicts   bool
+	ExpectedConflict string
+	Watch            bool
 }
 
 // Sync preserves local changes before pulling. It leaves same-binding
@@ -29,8 +31,26 @@ func (s *PlanService) Sync(ctx context.Context, message string) (*Result, error)
 // conservative plaintext three-way merge for a branched candidate, and then
 // installs only a locally accepted final branch root.
 func (s *PlanService) SyncWithOptions(ctx context.Context, message string, opts SyncOptions) (*Result, error) {
-	if opts.Watch && opts.MergeConflicts {
+	if opts.Watch && (opts.MergeConflicts || opts.ExpectedConflict != "") {
 		return nil, fmt.Errorf("watch does not accept an explicit conflict override")
+	}
+	// A confirmed retry may only reconcile the selected conflict. Running
+	// sync first could publish new edits if another process resolved it.
+	if opts.ExpectedConflict != "" {
+		return s.Merge(ctx, opts.ExpectedConflict, message)
+	}
+	profile := s.Policy()
+	if !profile.CanPublish() && !opts.MergeConflicts && profile.Pull != "never" {
+		return s.Pull(ctx)
+	}
+	if err := s.allowPublish(); err != nil {
+		return nil, err
+	}
+	if err := s.allowPull(); err != nil {
+		return nil, fmt.Errorf("%w, use backup to publish only", err)
+	}
+	if opts.Watch && (profile.Pull != "auto" || profile.Push != "on-commit" || profile.Commit == "manual") {
+		return nil, fmt.Errorf("%w: profile %q does not allow automatic two-way sync", policy.ErrForbidden, profile.Name)
 	}
 	unlock, err := s.lockWorkspace()
 	if err != nil {
@@ -47,17 +67,36 @@ func (s *PlanService) SyncWithOptions(ctx context.Context, message string, opts 
 	if opts.Watch && conflict.Push.Result.Status != "branched" {
 		return result, err
 	}
-	root, trustErr := s.acceptedObservedRoot(ctx, cid.Undef)
+	refs, trustErr := s.syncObservation(ctx, result)
+	if trustErr != nil {
+		return result, errors.Join(err, trustErr)
+	}
+	root, trustErr := s.checkObservedRoot(refs, cid.Undef)
 	if trustErr != nil {
 		return result, trustErr
 	}
-	if !opts.MergeConflicts && !opts.Watch {
+	if !opts.MergeConflicts && (!opts.Watch || profile.Conflict != "merge") {
+		conflict.ConflictVersion = s.conflictVersion(refs)
 		return result, err
 	}
-	if mergeErr := s.mergeBranchedCandidate(ctx, root); mergeErr != nil {
+	if mergeErr := s.mergeBranchedCandidate(ctx, refs, root); mergeErr != nil {
 		return result, mergeErr
 	}
 	return s.syncLocked(ctx, message, syncBackup)
+}
+
+// A fresh Push already checked and saved the Bucket snapshot. A conflict
+// recovered from history needs a new observation, even after a prior error.
+func (s *PlanService) syncObservation(ctx context.Context, result *Result) (bucketsync.Workspace, error) {
+	if result != nil && !result.ReconciledPending {
+		if result.Push.Observed != nil {
+			return *result.Push.Observed, nil
+		}
+		if result.Push.FetchError != "" {
+			return bucketsync.Workspace{}, fmt.Errorf("push acknowledged, refresh Bucket refs on the next sync: %s", result.Push.FetchError)
+		}
+	}
+	return s.sync.Observe(ctx)
 }
 
 // Foreground and background sync share the same operation lease and fetch
@@ -70,15 +109,28 @@ func (s *PlanService) syncLocked(ctx context.Context, message string, mode backu
 	}
 	result, err := s.backupLocked(ctx, message, mode)
 	if err != nil {
+		// A failed scan, trust check or signature cannot suppress discovery of
+		// other branches. A published conflict is handled by syncObservation.
+		var conflict *ConflictError
+		if s.Policy().Observes() && (!errors.As(err, &conflict) || conflict.Push.Result.Status != "branched") && ctx.Err() == nil {
+			_, fetchErr := s.fetchLocked(ctx)
+			err = errors.Join(err, fetchErr)
+		}
 		return result, err
 	}
-	workspace, err := s.sync.Observe(ctx)
+	workspace, err := s.syncObservation(ctx, result)
 	if err != nil {
 		return result, err
 	}
 	if len(workspace.Stashes) != 0 {
 		return result, ErrPendingWorkspace
 	}
+	return s.checkoutObserved(ctx, result, workspace, false)
+}
+
+// checkoutObserved is shared by sync and pull. Only a successfully installed
+// or already identical accepted tree may become the new edit base.
+func (s *PlanService) checkoutObserved(ctx context.Context, result *Result, workspace bucketsync.Workspace, readOnly bool) (*Result, error) {
 	localCandidate, err := rootCID(result.CandidateRoot)
 	if err != nil {
 		return result, err
@@ -90,33 +142,60 @@ func (s *PlanService) syncLocked(ctx context.Context, message string, mode backu
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	if root.String() != result.LocalRoot {
-		result.LocalCommit = workspace.Remote.CommitID
-		result.Skipped = false
-		if _, err := s.installSync(ctx, root, result); err != nil {
-			return result, err
-		}
-	} else if result.Skipped {
-		if err := s.history.RecordResult(s.plan.ID, *result); err != nil {
+	checkoutPending := result.CheckoutPending
+	install := root.String() != result.LocalRoot
+	// Sync already scanned and preserved local changes. Read-only pulls
+	// need their own scan. For a pending checkout, only plain workspaces
+	// can carry late edits across a second install.
+	if (readOnly && !checkoutPending) || (install && checkoutPending && !s.plan.Plain()) {
+		if err := s.requireCleanCheckout(ctx, result); err != nil {
 			return result, err
 		}
 	}
+	if install {
+		result.Skipped = false
+		if err := s.installSync(ctx, root, workspace.Remote, result); err != nil {
+			return result, err
+		}
+	}
+	// Every install retains its verified index until both metadata updates
+	// commit. The next run can then distinguish a late edit from a fresh pull.
 	if !workspace.Initialized || workspace.Base != workspace.Remote {
 		if err := s.sync.AdvanceBase(workspace.Base, workspace.Remote); err != nil {
 			return result, err
 		}
 	}
-	if !result.RetriedPending {
+	if checkoutPending || install || result.Skipped {
+		result.LocalCommit = workspace.Remote.CommitID
+		result.CheckoutPending = false
+		if err := s.history.RecordResult(s.plan.ID, *result); err != nil {
+			return result, err
+		}
+	}
+	if checkoutPending || install {
+		if err := removeInstallTransaction(s.syncTransactionPath() + ".installed"); err != nil {
+			return result, err
+		}
+	}
+	// A merged checkout can deliberately leave later edits for the next scan.
+	if !result.RetriedPending && !checkoutPending {
 		idx.Scanned(ctx, s.plan.ID)
 	}
 	return result, nil
 }
 
-func (s *PlanService) installSync(ctx context.Context, root cid.Cid, result *Result) (*Result, error) {
+func (s *PlanService) installSync(ctx context.Context, root cid.Cid, target bucketsync.Head, result *Result) error {
 	indexID := result.IndexID
-	fingerprints, err := s.installBindings(ctx, root, result.BindingFingerprints, &indexID)
+	completion := &checkoutCompletion{
+		BucketID: s.plan.BucketID, Branch: s.plan.Branch, Profile: s.profile(), ManifestFingerprint: result.ManifestFingerprint,
+		Target: target, preserveEdits: result.CheckoutPending && s.plan.Plain(),
+	}
+	if result.CheckoutPending && needsCheckout(result.Push) {
+		completion.CandidateRoot, completion.CandidateID = result.CandidateRoot, result.Push.Result.Candidate.ID
+	}
+	fingerprints, err := s.installBindings(ctx, root, result.BindingFingerprints, &indexID, completion)
 	if err != nil {
-		return result, err
+		return err
 	}
 	now := time.Now().UTC()
 	result.LocalRoot = root.String()
@@ -126,21 +205,14 @@ func (s *PlanService) installSync(ctx context.Context, root cid.Cid, result *Res
 	result.SourceFingerprint = combinedFingerprint(fingerprints)
 	result.BindingFingerprints = fingerprints
 	result.CompletedAt = now
-	if err := s.history.RecordResult(s.plan.ID, *result); err != nil {
-		return result, err
-	}
-	return result, nil
+	return nil
 }
 
-func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid.Cid) (resultErr error) {
+func (s *PlanService) mergeBranchedCandidate(ctx context.Context, workspace bucketsync.Workspace, remoteRoot cid.Cid) (resultErr error) {
 	if existing, err := s.history.Conflict(); err != nil {
 		return err
 	} else if existing != nil {
 		return &ManualMergeError{Checkout: *existing}
-	}
-	workspace, err := s.sync.Status()
-	if err != nil {
-		return err
 	}
 	if workspace.Remote.Root != remoteRoot.String() {
 		return fmt.Errorf("accepted conflict root %s is not the latest observed branch root %s", remoteRoot, workspace.Remote.Root)
@@ -166,6 +238,17 @@ func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid
 	baseRoot, err := rootCID(stash.Base.Root)
 	if err != nil {
 		return err
+	}
+	remote, base, err := s.mergeInputs(ctx, remoteRoot, baseRoot)
+	if err != nil {
+		return err
+	}
+	local, err := s.loadDataset(ctx, localRoot)
+	if err != nil {
+		return err
+	}
+	if err := validateDatasetForPlan(local.manifest, s.plan); err != nil {
+		return fmt.Errorf("%w: local commit bindings changed: %w", ErrBackupConflict, err)
 	}
 	conflictRoot := s.lockPath + ".conflicts"
 	if err := os.MkdirAll(conflictRoot, 0o700); err != nil {
@@ -199,13 +282,13 @@ func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid
 		if err := os.MkdirAll(versions, 0o700); err != nil {
 			return err
 		}
-		if err := s.restoreBindingVersion(ctx, baseRoot, binding, basePath, true); err != nil {
+		if err := s.restoreBindingVersion(ctx, base, binding, basePath); err != nil {
 			return err
 		}
-		if err := s.restoreBindingVersion(ctx, localRoot, binding, localPath, false); err != nil {
+		if err := s.restoreBindingVersion(ctx, local, binding, localPath); err != nil {
 			return err
 		}
-		if err := s.restoreBindingVersion(ctx, remoteRoot, binding, remotePath, true); err != nil {
+		if err := s.restoreBindingVersion(ctx, remote, binding, remotePath); err != nil {
 			return err
 		}
 		// Preserve every independent change in the editable checkout, even
@@ -292,31 +375,56 @@ func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid
 	return s.resolveStash(*stash, workspace.Remote, nil, mixed)
 }
 
-func (s *PlanService) restoreBindingVersion(
-	ctx context.Context,
-	root cid.Cid,
-	binding Binding,
-	destination string,
-	allowMissing bool,
-) error {
-	if !root.Defined() {
-		if allowMissing {
-			return os.MkdirAll(destination, 0o700)
-		}
-		return fmt.Errorf("binding %s snapshot root is undefined", binding.Name)
-	}
-	dataset, err := s.loadDataset(ctx, root)
-	if allowMissing && errors.Is(err, encryptedfs.ErrNotFound) {
-		return os.MkdirAll(destination, 0o700)
-	}
-	if err == nil {
-		err = s.filesystem.RestoreBinding(ctx, dataset, binding.ID, destination, s.keyResolver())
-	}
-	if allowMissing && errors.Is(err, encryptedfs.ErrNotFound) {
-		return os.MkdirAll(destination, 0o700)
-	}
+// Rebuilding a manifest from this device's bindings is safe only if it
+// accounts for the entire target. Keep the conflict intact on a mismatch.
+func (s *PlanService) mergeInputs(ctx context.Context, root, baseRoot cid.Cid) (*PlanDataset, *PlanDataset, error) {
+	remote, err := s.loadDataset(ctx, root)
 	if err != nil {
-		return fmt.Errorf("restore filesystem binding %s at %s: %w", binding.Name, root, err)
+		return nil, nil, err
+	}
+	if err := validateDatasetIdentity(remote.manifest, s.plan); err != nil {
+		return nil, nil, err
+	}
+	if err := validateBindingCoverage(planManifestFromDataset(remote.manifest), s.plan); err != nil {
+		return nil, nil, fmt.Errorf("%w: cannot reconcile all remote bindings: %w", ErrBackupConflict, err)
+	}
+	var base *PlanDataset
+	if baseRoot.Defined() {
+		base, err = s.loadDataset(ctx, baseRoot)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := validateDatasetIdentity(base.manifest, s.plan); err != nil {
+			return nil, nil, err
+		}
+		for _, b := range base.manifest.Bindings {
+			if !hasManifestBinding(remote, b.ID) {
+				return nil, nil, fmt.Errorf("%w: binding %q disappeared from the remote manifest", ErrBackupConflict, b.Name)
+			}
+		}
+	}
+	return remote, base, nil
+}
+
+func hasManifestBinding(dataset *PlanDataset, id string) bool {
+	if dataset != nil {
+		for _, b := range dataset.manifest.Bindings {
+			if b.ID == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *PlanService) restoreBindingVersion(ctx context.Context, dataset *PlanDataset, binding Binding, destination string) error {
+	// A local addition can be absent from both ancestor and remote manifests.
+	// Never treat a missing object referenced by a manifest as an empty tree.
+	if !hasManifestBinding(dataset, binding.ID) {
+		return os.MkdirAll(destination, 0o700)
+	}
+	if err := s.filesystem.RestoreBinding(ctx, dataset, binding.ID, destination, s.keyResolver()); err != nil {
+		return fmt.Errorf("restore filesystem binding %s at %s: %w", binding.Name, dataset.root, err)
 	}
 	return nil
 }
@@ -327,7 +435,7 @@ type ManualMergeError struct {
 
 func (e *ManualMergeError) Error() string {
 	return fmt.Sprintf(
-		"plan %s has plaintext conflicts checked out at %s; edit each binding's merged tree using its base/local/remote trees, then run `malt conflict resolve %s --manual`",
+		"plan %s has plaintext conflicts checked out at %s. Edit each binding's merged tree, review `malt conflict list` and run `malt conflict resolve %s --manual --expect <conflict_version>`",
 		e.Checkout.PlanID, e.Checkout.Path, e.Checkout.PlanID,
 	)
 }
@@ -335,21 +443,31 @@ func (e *ManualMergeError) Error() string {
 func (e *ManualMergeError) Unwrap() error { return ErrBackupConflict }
 
 type ConflictStatus struct {
-	PlanID   string             `json:"plan_id"`
-	PlanName string             `json:"plan_name"`
-	BucketID string             `json:"bucket_id"`
-	Branch   string             `json:"branch"`
-	Stashes  []bucketsync.Stash `json:"stashes,omitempty"`
-	Checkout *ConflictCheckout  `json:"checkout,omitempty"`
+	ConflictVersion string             `json:"conflict_version,omitempty"`
+	Remote          bucketsync.Head    `json:"remote"`
+	RemoteConflicts []string           `json:"remote_conflict_branches,omitempty"`
+	PlanID          string             `json:"plan_id"`
+	PlanName        string             `json:"plan_name"`
+	BucketID        string             `json:"bucket_id"`
+	Branch          string             `json:"branch"`
+	Stashes         []bucketsync.Stash `json:"stashes,omitempty"`
+	Checkout        *ConflictCheckout  `json:"checkout,omitempty"`
 }
 
 func (s *PlanService) ConflictStatus() (ConflictStatus, error) {
+	unlock, err := s.lockWorkspace()
+	if err != nil {
+		return ConflictStatus{}, err
+	}
+	defer unlock()
 	workspace, err := s.sync.Status()
 	if err != nil {
 		return ConflictStatus{}, err
 	}
 	status := ConflictStatus{
-		PlanID: s.plan.ID, PlanName: s.plan.Name, BucketID: s.plan.BucketID, Branch: s.plan.Branch,
+		ConflictVersion: s.conflictVersion(workspace), Remote: workspace.Remote,
+		RemoteConflicts: workspace.RemoteConflicts(),
+		PlanID:          s.plan.ID, PlanName: s.plan.Name, BucketID: s.plan.BucketID, Branch: s.plan.Branch,
 	}
 	for _, stash := range workspace.Stashes {
 		if stash.Status == "branched" {
@@ -364,6 +482,46 @@ func (s *PlanService) ConflictStatus() (ConflictStatus, error) {
 	return status, nil
 }
 
+// A confirmation belongs to a single preserved candidate and the selected
+// branch tip. Changing another branch in the Bucket does not invalidate it.
+// This is a comparison token, never proof of local trust or authorization.
+func (s *PlanService) conflictVersion(refs bucketsync.Workspace) string {
+	if len(refs.Stashes) != 1 || refs.Stashes[0].Status != "branched" {
+		return ""
+	}
+	stash, head := refs.Stashes[0], refs.Remote
+	if stash.ID == "" || stash.CandidateRoot == "" || head.CommitID == "" || head.Root == "" || head.Revision == 0 {
+		return ""
+	}
+	return combinedFingerprint(map[string]string{
+		"plan": s.plan.ID, "bucket": s.plan.BucketID, "branch": s.plan.Branch,
+		"stash": stash.ID, "candidate": stash.CandidateRoot,
+		"commit": head.CommitID, "root": head.Root, "revision": strconv.FormatUint(head.Revision, 10),
+	})
+}
+
+// Call under lockWorkspace. Reject stale local choices before contacting the
+// remote, then refresh and check again before using any mutation path.
+func (s *PlanService) selectedConflict(ctx context.Context, expected string) (bucketsync.Workspace, cid.Cid, error) {
+	stale := fmt.Errorf("%w: conflict or branch head changed, refresh workspace status and review the conflict again", ErrBackupConflict)
+	refs, err := s.sync.Status()
+	if err != nil {
+		return refs, cid.Undef, err
+	}
+	if expected == "" || expected != s.conflictVersion(refs) {
+		return refs, cid.Undef, stale
+	}
+	refs, err = s.sync.Observe(ctx)
+	if err != nil {
+		return refs, cid.Undef, err
+	}
+	if expected != s.conflictVersion(refs) {
+		return refs, cid.Undef, errors.Join(stale, s.recordTrackingHead(refs.Remote))
+	}
+	root, err := s.checkObservedRoot(refs, cid.Undef)
+	return refs, root, err
+}
+
 type ConflictResolution string
 
 const (
@@ -374,41 +532,48 @@ const (
 
 func (s *PlanService) ResolveConflict(
 	ctx context.Context,
+	expected string,
 	resolution ConflictResolution,
 	message string,
 ) (*Result, error) {
-	switch resolution {
-	case ConflictManual, ConflictKeepLocal, ConflictKeepRemote:
-	default:
+	if resolution != ConflictManual && resolution != ConflictKeepLocal && resolution != ConflictKeepRemote {
 		return nil, fmt.Errorf("unsupported backup conflict resolution %q", resolution)
+	}
+	if resolution != ConflictKeepRemote {
+		if err := s.allowPublish(); err != nil {
+			return nil, err
+		}
+	}
+	if resolution != ConflictKeepLocal {
+		if err := s.allowPull(); err != nil {
+			return nil, err
+		}
 	}
 	unlock, err := s.lockWorkspace()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	refs, err := s.sync.Status()
+	refs, root, err := s.selectedConflict(ctx, expected)
 	if err != nil {
 		return nil, err
 	}
-	stash := firstBranchedStash(refs)
-	if stash == nil || len(refs.Stashes) != 1 {
-		return nil, fmt.Errorf("plan %s requires exactly one unresolved conflict", s.plan.Name)
-	}
-	refs, err = s.sync.Observe(ctx)
-	if err != nil {
-		return nil, err
-	}
-	root, err := s.checkObservedRoot(refs, cid.Undef)
-	if err != nil {
-		return nil, err
-	}
+	stash := &refs.Stashes[0]
 	checkout, err := s.history.Conflict()
 	if err != nil {
 		return nil, err
 	}
 	if checkout != nil && (checkout.StashID != stash.ID || checkout.LocalRoot != stash.CandidateRoot) {
 		return nil, fmt.Errorf("conflict checkout does not match the selected stash")
+	}
+	if resolution != ConflictKeepRemote && !s.plan.Plain() {
+		base, err := rootCID(stash.Base.Root)
+		if err != nil {
+			return nil, err
+		}
+		if _, _, err := s.mergeInputs(ctx, root, base); err != nil {
+			return nil, err
+		}
 	}
 	var mixed string
 	if resolution == ConflictManual {
@@ -427,7 +592,7 @@ func (s *PlanService) ResolveConflict(
 		if err != nil {
 			return nil, err
 		}
-		installed, err = s.installBindings(ctx, root, fingerprints, &indexID)
+		installed, err = s.installBindings(ctx, root, fingerprints, &indexID, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -512,7 +677,7 @@ func (s *PlanService) installManualConflictCheckout(ctx context.Context, root ci
 	return indexID, s.installAccepted(ctx, root, s.syncTransactionPath(), entries)
 }
 
-func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expectedFingerprints map[string]string, indexID *string) (installed map[string]string, resultErr error) {
+func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expectedFingerprints map[string]string, indexID *string, completion *checkoutCompletion) (installed map[string]string, resultErr error) {
 	journalPath := s.syncTransactionPath()
 	if err := (installer{planID: s.plan.ID}).recoverInstallTransaction(journalPath); err != nil {
 		return nil, err
@@ -534,6 +699,13 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 	}
 	installed = make(map[string]string, len(s.plan.Bindings))
 	index := make(idx.Index)
+	var previous idx.Index
+	if (completion != nil && completion.preserveEdits) || dataset.plain != nil && *indexID != "" {
+		previous, err = idx.Load(s.indexDir(), *indexID)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for _, binding := range s.plan.Bindings {
 		entry, err := prepareInstallEntry(binding.Name, binding.Source, ".malt-sync-")
 		if err != nil {
@@ -558,11 +730,6 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 		_ = parent.Close()
 		var restoreErr error
 		if dataset.plain != nil && *indexID != "" {
-			previous, readErr := idx.Load(s.indexDir(), *indexID)
-			if readErr != nil {
-				_ = nextRoot.Close()
-				return nil, readErr
-			}
 			restoreErr = dataset.plain.restoreWorkspace(ctx, dataset, nextRoot, previous[binding.ID])
 		} else {
 			restoreErr = s.filesystem.RestoreBindingRoot(ctx, dataset, binding.ID, nextRoot, s.keyResolver())
@@ -581,6 +748,11 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 		}
 	}
 
+	if completion != nil && completion.preserveEdits {
+		if err := s.planMergedCheckout(ctx, previous, index, entries); err != nil {
+			return nil, err
+		}
+	}
 	for i := range entries {
 		info, err := os.Lstat(entries[i].Destination)
 		if err == nil {
@@ -601,6 +773,13 @@ func (s *PlanService) installBindings(ctx context.Context, root cid.Cid, expecte
 	*indexID, err = index.Save(s.indexDir())
 	if err != nil {
 		return nil, err
+	}
+	if completion != nil {
+		if len(entries) == 0 {
+			return nil, fmt.Errorf("checkout requires a bound workspace")
+		}
+		completion.IndexID, completion.Fingerprints = *indexID, installed
+		entries[0].Completion = completion
 	}
 	cleanupStaging = false
 	return installed, s.installAccepted(ctx, root, journalPath, entries)

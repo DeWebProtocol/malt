@@ -195,11 +195,11 @@ var bucketBranchesCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		values, err := gateway.BucketBranches(cmd.Context())
+		values, err := gateway.FetchRefs(cmd.Context(), 0)
 		if err != nil {
 			return err
 		}
-		printJSON(map[string]any{"branches": values})
+		printJSON(values)
 		return nil
 	},
 }

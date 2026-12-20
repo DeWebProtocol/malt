@@ -20,6 +20,9 @@ type untrackPath struct {
 // IgnoreUntrack stages exactly one explicit removal from the managed tree.
 // It never unlinks the user's file, installs a tree or directly calls Push.
 func (s *PlanService) IgnoreUntrack(ctx context.Context, binding, name string) (*Result, error) {
+	if err := s.allowPublish(); err != nil {
+		return nil, err
+	}
 	unlock, err := s.lockWorkspace()
 	if err != nil {
 		return nil, err

@@ -77,23 +77,21 @@ func (p *recordingPlanRootPolicy) ObserveHead(alias, source, datasetID, branch, 
 func TestCurrentPlanFilesystemCapabilityAndErrorShapesCompile(t *testing.T) {
 	_ = PlanServiceOptions{Plan: Plan{}}
 	_ = UnacceptedRootError{"", "", cid.Undef, cid.Undef, false, nil}
-	_ = PlanFailure{"", "", "", "", false, "", false, nil, "", "", "", false, ""}
+	_ = PlanFailure{"", "", "", "", false, "", "", false, nil, "", "", "", false, ""}
 }
 
 func TestAcceptedObservedRootRecordsObservationNotCandidate(t *testing.T) {
 	remoteRoot := cid.MustParse("bafkqaaa")
 	policy := &recordingPlanRootPolicy{acceptedErr: errors.New("no accepted root")}
 	service := &PlanService{
-		plan: Plan{ID: "plan-one", Name: "documents", BucketID: "bucket-one", Branch: "main"},
-		sync: &fakeSync{workspace: bucketsync.Workspace{
-			Remote: bucketsync.Head{CommitID: "commit-seven", Root: remoteRoot.String(), Revision: 7},
-		}},
+		plan:  Plan{ID: "plan-one", Name: "documents", BucketID: "bucket-one", Branch: "main"},
 		roots: policy,
 	}
-	_, err := service.acceptedObservedRoot(t.Context(), cid.Undef)
+	refs := bucketsync.Workspace{Remote: bucketsync.Head{CommitID: "commit-seven", Root: remoteRoot.String(), Revision: 7}}
+	_, err := service.checkObservedRoot(refs, cid.Undef)
 	var rootErr *UnacceptedRootError
 	if !errors.As(err, &rootErr) {
-		t.Fatalf("acceptedObservedRoot error = %v", err)
+		t.Fatalf("checkObservedRoot error = %v", err)
 	}
 	if rootErr.CandidateRecorded {
 		t.Fatalf("unaccepted root state = %#v", rootErr)
@@ -114,13 +112,11 @@ func TestAcceptedObservedRootIdentifiesMatchingLocalCandidate(t *testing.T) {
 	policy := &recordingPlanRootPolicy{acceptedErr: errors.New("no accepted root")}
 	policy.candidates = []recordedPlanCandidate{{alias: "backup:bucket-one:main", candidate: remoteRoot, base: policy.accepted}}
 	service := &PlanService{
-		plan: Plan{ID: "plan-one", Name: "documents", BucketID: "bucket-one", Branch: "main"},
-		sync: &fakeSync{workspace: bucketsync.Workspace{
-			Remote: bucketsync.Head{CommitID: "commit-seven", Root: remoteRoot.String(), Revision: 7},
-		}},
+		plan:  Plan{ID: "plan-one", Name: "documents", BucketID: "bucket-one", Branch: "main"},
 		roots: policy,
 	}
-	_, err := service.acceptedObservedRoot(t.Context(), remoteRoot)
+	refs := bucketsync.Workspace{Remote: bucketsync.Head{CommitID: "commit-seven", Root: remoteRoot.String(), Revision: 7}}
+	_, err := service.checkObservedRoot(refs, remoteRoot)
 	var rootErr *UnacceptedRootError
 	if !errors.As(err, &rootErr) || !rootErr.CandidateRecorded {
 		t.Fatalf("matching candidate error = %#v, %v", rootErr, err)
@@ -131,13 +127,11 @@ func TestAcceptedObservedRootRejectsStaleObservationBeforeTrustSelection(t *test
 	staleErr := errors.New("stale observation")
 	policy := &recordingPlanRootPolicy{accepted: cid.MustParse("bafkqaaa"), observeErr: staleErr}
 	service := &PlanService{
-		plan: Plan{ID: "plan-one", Name: "documents", BucketID: "bucket-one", Branch: "main"},
-		sync: &fakeSync{workspace: bucketsync.Workspace{
-			Remote: bucketsync.Head{CommitID: "commit-one", Root: "bafkqaaa", Revision: 1},
-		}},
+		plan:  Plan{ID: "plan-one", Name: "documents", BucketID: "bucket-one", Branch: "main"},
 		roots: policy,
 	}
-	if _, err := service.acceptedObservedRoot(t.Context(), cid.Undef); !errors.Is(err, staleErr) {
+	refs := bucketsync.Workspace{Remote: bucketsync.Head{CommitID: "commit-one", Root: "bafkqaaa", Revision: 1}}
+	if _, err := service.checkObservedRoot(refs, cid.Undef); !errors.Is(err, staleErr) {
 		t.Fatalf("stale observation error = %v", err)
 	}
 }

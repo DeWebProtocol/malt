@@ -91,6 +91,8 @@ func (s *PlanService) trackedIndex() (workspace.Index, error) {
 	}
 	if pending != nil {
 		last = &pending.Result
+	} else if err := s.resumeInstalledCheckout(last); err != nil {
+		return nil, err
 	}
 	return workspace.Load(s.indexDir(), last.IndexID)
 }

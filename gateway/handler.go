@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/dewebprotocol/malt-client/node"
@@ -47,13 +49,28 @@ func NewHandler(n *node.Node, token string) (http.Handler, error) {
 		ref, err := n.History.Head(r.Context(), r.URL.Query().Get("branch"))
 		respond(w, 200, ref, err)
 	})
+	mux.HandleFunc("GET "+base+"/head/events", h.headEvents)
 	mux.HandleFunc("GET "+base+"/commits/{id}", func(w http.ResponseWriter, r *http.Request) {
 		commit, err := n.History.GetCommit(r.Context(), r.PathValue("id"))
 		respond(w, 200, commit, err)
 	})
 	mux.HandleFunc("GET "+base+"/branches", func(w http.ResponseWriter, r *http.Request) {
-		refs, err := n.History.Branches(r.Context())
-		respond(w, 200, map[string]any{"branches": refs}, err)
+		w.Header().Set("Cache-Control", "private, no-store")
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil {
+			reject(w, http.StatusBadRequest)
+			return
+		}
+		var since uint64
+		if values, ok := query["since"]; ok {
+			since, err = strconv.ParseUint(query.Get("since"), 10, 64)
+			if len(values) != 1 || err != nil || since == 0 {
+				reject(w, http.StatusBadRequest)
+				return
+			}
+		}
+		snapshot, err := n.History.FetchRefs(r.Context(), since)
+		respond(w, http.StatusOK, snapshot, err)
 	})
 	mux.HandleFunc("POST "+base+"/branches", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
@@ -72,6 +89,16 @@ func NewHandler(n *node.Node, token string) (http.Handler, error) {
 			return
 		}
 		result, err := n.History.Push(r.Context(), request)
+		if err == nil {
+			// Do not enlarge a durable receipt or turn a failed observation
+			// into a failed publication. Large sets use a separate fetch.
+			const maxSnapshot = 1 << 20
+			if refs, readErr := n.History.PushRefs(r.Context(), maxSnapshot); readErr == nil {
+				if data, encodeErr := json.Marshal(refs); encodeErr == nil && len(data) <= maxSnapshot {
+					result.BucketHead = refs
+				}
+			}
+		}
 		status := http.StatusCreated
 		if result.Status == "branched" {
 			status = http.StatusConflict

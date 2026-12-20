@@ -45,9 +45,10 @@ func (p *projection) filter() func(string) bool {
 }
 
 type planProjection struct {
-	views   map[string]*projection
-	rules   map[string]string
-	preview IgnorePreview
+	views    map[string]*projection
+	rules    map[string]string
+	preview  IgnorePreview
+	previous workspace.Index
 }
 
 func (s *PlanService) ignorePath() string { return s.lockPath + ".ignore" }
@@ -155,7 +156,7 @@ func inspectBinding(ctx context.Context, source string, cfg workspace.IgnoreConf
 }
 
 func (s *PlanService) inspect(ctx context.Context, previous workspace.Index) (planProjection, error) {
-	p := planProjection{views: map[string]*projection{}}
+	p := planProjection{views: map[string]*projection{}, previous: previous}
 	if s.ignore == nil {
 		return p, nil
 	}
@@ -203,17 +204,11 @@ func (s *PlanService) reviewProjection(p *planProjection, pending *PendingBackup
 	}
 	var candidates []string
 	if len(p.preview.Changes) > 0 {
-		var oldID string
-		if state.LastResult != nil {
-			oldID = state.LastResult.IndexID
-		}
-		previous, err := workspace.Load(s.indexDir(), oldID)
-		if err != nil {
-			return false, err
-		}
+		// Use the same installed baseline as the scan, even when history
+		// still points to the snapshot before an interrupted checkout.
 		for _, b := range s.plan.Bindings {
 			for name := range p.views[b.ID].selected {
-				if _, ok := previous[b.ID][name]; name != "" && !ok {
+				if _, ok := p.previous[b.ID][name]; name != "" && !ok {
 					candidates = append(candidates, b.Name+"/"+name)
 				}
 			}
@@ -278,6 +273,11 @@ func (s *PlanService) inspectLast(ctx context.Context) (planProjection, *Pending
 	pending, err := s.history.Pending()
 	if err != nil {
 		return p, nil, err
+	}
+	if pending == nil {
+		if err := s.resumeInstalledCheckout(last); err != nil {
+			return p, nil, err
+		}
 	}
 	index, err := workspace.Load(s.indexDir(), last.IndexID)
 	if err != nil {

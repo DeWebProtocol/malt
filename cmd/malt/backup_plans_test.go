@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -89,7 +90,7 @@ func TestPrepareSyncRetryAcceptsEveryObservedPlanRootInOneRound(t *testing.T) {
 			t.Fatal(err)
 		}
 		result.Failures = append(result.Failures, clientbackup.PlanFailure{
-			PlanName: fmt.Sprintf("plan-%d", index), TrustAlias: alias,
+			PlanID: fmt.Sprintf("id-%d", index), PlanName: fmt.Sprintf("plan-%d", index), TrustAlias: alias,
 			ObservedRoot: observedRoot,
 		})
 	}
@@ -104,6 +105,9 @@ func TestPrepareSyncRetryAcceptsEveryObservedPlanRootInOneRound(t *testing.T) {
 	}
 	if !retry || confirmations != len(result.Failures) {
 		t.Fatalf("retry=%v confirmations=%d, want true/%d", retry, confirmations, len(result.Failures))
+	}
+	if !reflect.DeepEqual(request.Plans, []string{"id-0", "id-1", "id-2", "id-3", "id-4"}) {
+		t.Fatalf("wrong plans after trust confirmation: %v", request.Plans)
 	}
 	records, err := store.ListStates()
 	if err != nil {
@@ -144,10 +148,15 @@ func TestPrepareSyncRetryAcceptsLocallyVerifiedCandidateThroughCandidatePolicy(t
 	if _, err := store.AddCandidate(alias, candidate, "", "local-backup"); err != nil {
 		t.Fatal(err)
 	}
-	request := clientbackup.PlanRequest{}
-	result := &clientbackup.BatchResult{Operation: "sync", Failures: []clientbackup.PlanFailure{{
-		PlanName: "plan", TrustAlias: alias, ObservedRoot: candidate, CandidateRecorded: true,
-	}}}
+	request := clientbackup.PlanRequest{
+		Plans: []string{"docs", "other"}, ExpectedConflicts: map[string]string{"docs": "X", "other": "Y"},
+	}
+	result := &clientbackup.BatchResult{
+		Operation: "sync", Runs: []clientbackup.PlanRun{{PlanID: "other"}},
+		Failures: []clientbackup.PlanFailure{{
+			PlanID: "docs", PlanName: "plan", TrustAlias: alias, ObservedRoot: candidate, CandidateRecorded: true,
+		}},
+	}
 	prompt := ""
 	retry, err := prepareSyncRetryWithConfirm(rootCmd, &request, result, func(value string) (bool, error) {
 		prompt = value
@@ -159,6 +168,9 @@ func TestPrepareSyncRetryAcceptsLocallyVerifiedCandidateThroughCandidatePolicy(t
 	if !retry || !strings.Contains(prompt, "locally verified candidate") {
 		t.Fatalf("candidate retry=%v prompt=%q", retry, prompt)
 	}
+	if !reflect.DeepEqual(request.Plans, []string{"docs"}) || request.ExpectedConflicts != nil || request.MergeConflicts {
+		t.Fatalf("replayed a merge while retrying after trust approval: %+v", request)
+	}
 	record, err := store.GetState(alias)
 	if err != nil {
 		t.Fatal(err)
@@ -168,24 +180,31 @@ func TestPrepareSyncRetryAcceptsLocallyVerifiedCandidateThroughCandidatePolicy(t
 	}
 }
 
-func TestPrepareSyncRetryEnablesAllLocalMergesWithOneConfirmation(t *testing.T) {
-	request := clientbackup.PlanRequest{}
+func TestPrepareSyncRetryConfirmsOnlyVersionedConflicts(t *testing.T) {
+	request := clientbackup.PlanRequest{Plans: []string{"mirror", "one", "two", "other"}}
 	result := &clientbackup.BatchResult{
 		Operation: "sync",
+		Runs:      []clientbackup.PlanRun{{PlanID: "mirror"}},
 		Failures: []clientbackup.PlanFailure{
-			{PlanName: "one", MergeAvailable: true, ConflictBranch: "conflicts/one"},
-			{PlanName: "two", MergeAvailable: true, ConflictBranch: "conflicts/two"},
+			{PlanID: "id-1", PlanName: "one", MergeAvailable: true, ConflictBranch: "conflicts/one", ConflictVersion: "X"},
+			{PlanID: "id-2", PlanName: "two", MergeAvailable: true, ConflictBranch: "conflicts/two", ConflictVersion: "Y"},
+			{PlanID: "other", PlanName: "other", MergeAvailable: true, ConflictBranch: "conflicts/other"},
 		},
 	}
 	confirmations := 0
-	retry, err := prepareSyncRetryWithConfirm(rootCmd, &request, result, func(string) (bool, error) {
+	retry, err := prepareSyncRetryWithConfirm(rootCmd, &request, result, func(prompt string) (bool, error) {
+		if strings.Contains(prompt, "other") || strings.Contains(prompt, "mirror") {
+			t.Fatalf("unrelated plan in prompt: %s", prompt)
+		}
 		confirmations++
 		return true, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !retry || !request.MergeConflicts || confirmations != 1 {
-		t.Fatalf("retry=%v merge=%v confirmations=%d, want true/true/1", retry, request.MergeConflicts, confirmations)
+	if !retry || request.MergeConflicts || confirmations != 1 ||
+		!reflect.DeepEqual(request.Plans, []string{"id-1", "id-2"}) ||
+		!reflect.DeepEqual(request.ExpectedConflicts, map[string]string{"id-1": "X", "id-2": "Y"}) {
+		t.Fatalf("retry=%v request=%+v confirmations=%d", retry, request, confirmations)
 	}
 }

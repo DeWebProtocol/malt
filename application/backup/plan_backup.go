@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/dewebprotocol/malt-client/bucketsync"
-	"github.com/dewebprotocol/malt-client/internal/filelock"
 	encryptedfs "github.com/dewebprotocol/malt-client/unixfs/encrypted"
 	idx "github.com/dewebprotocol/malt-client/workspace"
 	"github.com/dewebprotocol/malt-core/derivation"
@@ -25,25 +24,42 @@ const (
 	ordinaryBackup backupMode = iota
 	syncBackup
 	localCommit
+	scheduledCommit
 )
 
+func (mode backupMode) localOnly() bool { return mode == localCommit || mode == scheduledCommit }
+
+// ScheduledCommit honors the offline policy while leaving publication to
+// an explicit Push. A later timer tick cannot drain the pending commit.
+func (s *PlanService) ScheduledCommit(ctx context.Context, message string) (*Result, error) {
+	if err := s.allowPublish(); err != nil {
+		return nil, err
+	}
+	return s.backup(ctx, message, scheduledCommit)
+}
+
 func (s *PlanService) Backup(ctx context.Context, message string) (*Result, error) {
+	if err := s.allowPublish(); err != nil {
+		return nil, err
+	}
 	return s.backup(ctx, message, ordinaryBackup)
 }
 
 func (s *PlanService) backup(ctx context.Context, message string, mode backupMode) (*Result, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	unlock, err := filelock.Acquire(s.lockPath, 10*time.Second)
+	unlock, err := s.lockWorkspace()
 	if err != nil {
 		return nil, fmt.Errorf("lock backup plan %s: %w", s.plan.Name, err)
 	}
-	defer func() { _ = unlock() }()
+	defer unlock()
 	return s.backupLocked(ctx, message, mode)
 }
 
 func (s *PlanService) backupLocked(ctx context.Context, message string, mode backupMode) (*Result, error) {
-	return s.prepareLocked(ctx, message, mode, nil)
+	result, err := s.prepareLocked(ctx, message, mode, nil)
+	if mode == ordinaryBackup {
+		s.trackPublication(result)
+	}
+	return result, err
 }
 
 func (s *PlanService) prepareLocked(ctx context.Context, message string, mode backupMode, untrack *untrackPath) (backupResult *Result, resultErr error) {
@@ -62,7 +78,7 @@ func (s *PlanService) prepareLocked(ctx context.Context, message string, mode ba
 		if recovered, err := s.recoverResolution(pending); err != nil {
 			return nil, err
 		} else if !recovered {
-			if mode == localCommit {
+			if mode.localOnly() {
 				return &pending.Result, fmt.Errorf("%w: push or resolve the existing local commit first", ErrPendingWorkspace)
 			}
 			return s.retryPending(ctx, *pending)
@@ -75,6 +91,16 @@ func (s *PlanService) prepareLocked(ctx context.Context, message string, mode ba
 	manifestFingerprint, err := s.manifestFingerprint()
 	if err != nil {
 		return nil, err
+	}
+	if err := s.prepareCheckout(last, manifestFingerprint); err != nil {
+		return nil, err
+	}
+	if last.CheckoutPending {
+		if mode != syncBackup {
+			return nil, fmt.Errorf("%w: finish checkout for %s before committing", ErrPendingWorkspace, s.plan.Name)
+		}
+		last.resumeCheckout()
+		return last, nil
 	}
 	previous, err := idx.Load(s.indexDir(), last.IndexID)
 	if err != nil {
@@ -211,7 +237,7 @@ func (s *PlanService) prepareLocked(ctx context.Context, message string, mode ba
 	acceptedBase := baseCID.Defined() && acceptedErr == nil && accepted.Equals(baseCID)
 	// An observation or trust decision is not an installation. Never
 	// claim an unrelated revision as the parent of work from this disk.
-	if mode != ordinaryBackup || s.plan.Watch || s.plan.Layout != "" || last.LocalRoot != "" {
+	if mode != ordinaryBackup || (s.plan.Scheduled() && s.Policy().WatchesFiles()) || s.plan.Layout != "" || last.LocalRoot != "" {
 		if last.LocalRoot != workspace.Base.Root {
 			return nil, fmt.Errorf("no matching local baseline for %s, restore the remote dataset to a separate directory and compare before publishing", s.plan.Name)
 		}
@@ -262,7 +288,7 @@ func (s *PlanService) prepareLocked(ctx context.Context, message string, mode ba
 		changed = s.plan.Bindings
 		needsUnchangedBindings = false
 	}
-	if durable && !s.plan.Plain() && (mode == localCommit || manifestChanged || baseCID.Defined() && !needsUnchangedBindings) {
+	if durable && !s.plan.Plain() && (mode.localOnly() || s.Policy().Offline == "freeze" || manifestChanged || baseCID.Defined() && !needsUnchangedBindings) {
 		changed = s.plan.Bindings
 		needsUnchangedBindings = false
 		manifestChanged = true
@@ -389,33 +415,7 @@ func (s *PlanService) prepareLocked(ctx context.Context, message string, mode ba
 	if err := s.recheckSelection(ctx, baseline, projection); err != nil {
 		return nil, err
 	}
-	indexID, err := index.Save(s.indexDir())
-	if err != nil {
-		return nil, fmt.Errorf("save workspace index: %w", err)
-	}
-	if s.plan.Plain() && candidate.Equals(baseCID) {
-		result := &Result{PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch, Source: s.plan.ID, Profile: s.profile(), Base: base, LocalRoot: base.Root, LocalCommit: base.CommitID, Skipped: true, CompletedAt: time.Now().UTC(), IndexID: indexID, BindingFingerprints: before, SourceFingerprint: combinedFingerprint(before), ManifestFingerprint: manifestFingerprint}
-		return result, s.history.RecordResult(s.plan.ID, *result)
-	}
-	if durable {
-		if err := s.freeze(ctx, snapshot); err != nil {
-			return nil, err
-		}
-	} else {
-		if mode == localCommit {
-			return nil, fmt.Errorf("filesystem cannot retain local commits")
-		}
-		if err := snapshot.Publish(ctx); err != nil {
-			return nil, fmt.Errorf("publish locally verified snapshot: %w", err)
-		}
-	}
-	candidateBase := cid.Undef
-	if acceptedErr == nil && accepted.Defined() {
-		candidateBase = accepted
-	}
-	if err := s.roots.ObserveCandidate(alias, candidate, candidateBase, s.profile()+":"+s.plan.ID); err != nil {
-		return nil, fmt.Errorf("record locally verified workspace candidate %s: %w", candidate, err)
-	}
+	unchanged := s.plan.Plain() && candidate.Equals(baseCID)
 	message = strings.TrimSpace(message)
 	if message == "" {
 		message = strings.TrimSpace(s.plan.Message)
@@ -425,6 +425,43 @@ func (s *PlanService) prepareLocked(ctx context.Context, message string, mode ba
 		if s.plan.Plain() {
 			message = "UnixFS workspace update"
 		}
+	}
+	// Build the detached signature before freezing any publication state.
+	// An offline coalescing workspace keeps its old index and remains dirty.
+	var signed bucketsync.Stash
+	var offline error
+	if durable && !unchanged {
+		signed, offline = s.prepareCommit(ctx, candidate, base, message, mode)
+		if signed.SignedCommit == nil {
+			if offline == nil {
+				offline = fmt.Errorf("signer returned no local commit")
+			}
+			return nil, offline
+		}
+	}
+	indexID, err := index.Save(s.indexDir())
+	if err != nil {
+		return nil, fmt.Errorf("save workspace index: %w", err)
+	}
+	if unchanged {
+		result := &Result{PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch, Source: s.plan.ID, Profile: s.profile(), Base: base, LocalRoot: base.Root, LocalCommit: base.CommitID, Skipped: true, CompletedAt: time.Now().UTC(), IndexID: indexID, BindingFingerprints: before, SourceFingerprint: combinedFingerprint(before), ManifestFingerprint: manifestFingerprint}
+		return result, s.history.RecordResult(s.plan.ID, *result)
+	}
+	if durable {
+		if err := s.freeze(ctx, snapshot); err != nil {
+			return nil, err
+		}
+	} else {
+		if mode.localOnly() {
+			return nil, fmt.Errorf("filesystem cannot retain local commits")
+		}
+		if err := snapshot.Publish(ctx); err != nil {
+			return nil, fmt.Errorf("publish locally verified snapshot: %w", err)
+		}
+	}
+	candidateBase := cid.Undef
+	if acceptedErr == nil && accepted.Defined() {
+		candidateBase = accepted
 	}
 	result := &Result{
 		PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch,
@@ -442,10 +479,31 @@ func (s *PlanService) prepareLocked(ctx context.Context, message string, mode ba
 		CandidateBase: candidateBaseText, CandidateRecorded: true,
 		Result: *result, CreatedAt: time.Now().UTC(),
 	}
-	if err := s.history.SetPending(pending); err != nil {
-		return result, fmt.Errorf("journal backup plan candidate %s: %w", candidate, err)
+	if durable {
+		// One history mutation commits the index, signed intent and replay ID.
+		// A restart can rebuild the workspace stash from this record alone.
+		pending.StashID, pending.PushID = signed.ID, signed.PushID
+		pending.SignedCommit, pending.CreatedAt = signed.SignedCommit, signed.CreatedAt
+		pending.Result.LocalCommit = signed.SignedCommit.ID
+		registry, ok := s.roots.(publicationPolicy)
+		if !ok {
+			return nil, fmt.Errorf("workspace lacks a durable publication policy")
+		}
+		err = registry.RecordPublication(alias, s.publicationSource(), pending.publication())
+	} else {
+		err = s.roots.ObserveCandidate(alias, candidate, candidateBase, s.publicationSource())
 	}
-	return s.publishCommit(ctx, pending, false, mode == localCommit)
+	if err != nil {
+		return nil, fmt.Errorf("record locally verified workspace candidate %s: %w", candidate, err)
+	}
+	if err := s.history.SetPending(pending); err != nil {
+		return nil, fmt.Errorf("journal backup plan candidate %s: %w", candidate, err)
+	}
+	result, err = s.publishCommit(ctx, pending, false, mode.localOnly() || offline != nil)
+	if offline != nil {
+		err = errors.Join(err, fmt.Errorf("local commit %s saved: %w", pending.Result.LocalCommit, offline))
+	}
+	return result, err
 }
 
 func (s *PlanService) retryPending(ctx context.Context, pending PendingBackup) (*Result, error) {
@@ -472,21 +530,36 @@ func (s *PlanService) retryPending(ctx context.Context, pending PendingBackup) (
 		return nil, fmt.Errorf("decode pending backup candidate base: %w", err)
 	}
 	alias := PlanRootAlias(s.plan.BucketID, s.plan.Branch)
-	accepted, acceptedErr := s.roots.AcceptedRoot(alias)
-	if acceptedErr != nil || !accepted.Equals(candidate) {
-		found, err := s.roots.HasCandidate(alias, candidate, candidateBase)
-		if err != nil {
-			return nil, fmt.Errorf("validate locally verified pending candidate %s: %w", candidate, err)
+	_, durable := s.filesystem.(frozenPublisher)
+	if pending.Frozen != durable {
+		return nil, fmt.Errorf("%w: pending publication does not match workspace storage", ErrPendingWorkspace)
+	}
+	var verified bool
+	if pending.Frozen {
+		registry, ok := s.roots.(publicationPolicy)
+		if !ok {
+			return nil, fmt.Errorf("workspace lacks a durable publication policy")
 		}
-		if !found {
-			return nil, fmt.Errorf("%w; durable trust state has no exact pending candidate %s", ErrPendingWorkspace, candidate)
-		}
+		verified, err = registry.HasPublication(alias, s.publicationSource(), pending.publication())
+	} else if accepted, e := s.roots.AcceptedRoot(alias); e == nil && accepted.Equals(candidate) {
+		verified = true
+	} else {
+		verified, err = s.roots.HasCandidate(alias, candidate, candidateBase)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("validate locally verified pending candidate %s: %w", candidate, err)
+	}
+	if !verified {
+		return nil, fmt.Errorf("%w; durable trust state has no exact pending candidate %s", ErrPendingWorkspace, candidate)
 	}
 	return s.publishCommit(ctx, pending, true, false)
 }
 
 func (s *PlanService) publishCommit(ctx context.Context, pending PendingBackup, retry, localOnly bool) (*Result, error) {
 	result := pending.Result
+	if err := pending.checkFrozenCommit(); err != nil {
+		return &result, err
+	}
 	candidate, err := cid.Parse(result.CandidateRoot)
 	if err != nil {
 		return nil, err
@@ -531,25 +604,19 @@ func (s *PlanService) publishCommit(ctx context.Context, pending PendingBackup, 
 		}
 	}
 	if pending.Frozen {
-		if pending.SignedCommit != nil && (stash.SignedCommit == nil || stash.SignedCommit.ID != pending.SignedCommit.ID) {
+		if stash.SignedCommit == nil || stash.SignedCommit.ID != pending.SignedCommit.ID {
 			return &result, fmt.Errorf("local commit differs from pending signed request")
 		}
-		signer, ok := s.sync.(stashSigner)
-		if !ok {
-			return &result, fmt.Errorf("workspace lacks a local commit signer")
-		}
-		stash, err = signer.SignStash(ctx, stash, localOnly)
-		if stash.SignedCommit == nil {
-			if err == nil {
-				err = fmt.Errorf("signer returned no local commit")
+		if retry {
+			signer, ok := s.sync.(stashSigner)
+			if !ok {
+				return &result, fmt.Errorf("workspace lacks a local commit signer")
 			}
-			return &result, err
+			if _, err := signer.SignStash(ctx, stash, false); err != nil {
+				return &result, err
+			}
 		}
-		result.LocalCommit = stash.SignedCommit.ID
-	}
-	// A disconnected publisher may have completed the local signature
-	// before failing to confirm the current login. Keep the envelope.
-	if err = errors.Join(err, s.history.MarkPendingStaged(candidate.String(), stash)); err != nil {
+	} else if err := s.history.MarkPendingStaged(candidate.String(), stash); err != nil {
 		return &result, err
 	}
 	if localOnly {
@@ -573,6 +640,10 @@ func (s *PlanService) publishCommit(ctx context.Context, pending PendingBackup, 
 	}
 	result.Push = push
 	result.Pending = false
+	// A one-way backup keeps the acknowledged commit as its base, even
+	// when a subsequent observation finds a newer commit. A server merge
+	// from a previously frozen request always needs reconciliation.
+	result.CheckoutPending = s.plan.Plain() && needsCheckout(push) && (s.Policy().Pull != "never" || push.Result.Status == "merged")
 	result.CompletedAt = time.Now().UTC()
 	if push.Result.Status == "branched" {
 		if err := s.history.MarkPendingConflict(candidate.String(), result); err != nil {
@@ -583,12 +654,7 @@ func (s *PlanService) publishCommit(ctx context.Context, pending PendingBackup, 
 	if err := s.history.CompletePending(candidate.String(), s.plan.ID, result); err != nil {
 		return &result, err
 	}
-	if pending.Frozen {
-		if err := s.cleanPublication(); err != nil {
-			return &result, err
-		}
-	}
-	return &result, nil
+	return &result, s.finishPublication(pending)
 }
 
 func (s *PlanService) bindingFingerprints(ctx context.Context) (map[string]string, error) {

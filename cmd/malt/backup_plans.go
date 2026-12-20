@@ -18,6 +18,7 @@ import (
 	clientbackup "github.com/dewebprotocol/malt-client/application/backup"
 	"github.com/dewebprotocol/malt-client/internal/bucketbranch"
 	localruntime "github.com/dewebprotocol/malt-client/internal/runtime"
+	"github.com/dewebprotocol/malt-client/policy"
 	gatewayclient "github.com/dewebprotocol/malt-client/transport"
 	"github.com/dewebprotocol/malt-client/workspace"
 	cid "github.com/ipfs/go-cid"
@@ -178,13 +179,14 @@ func runBackupBind(cmd *cobra.Command, args []string) error {
 	if err := confirmBindingPreview(cmd, preview); err != nil {
 		return err
 	}
-	if err := ensureBucketBranch(cmd.Context(), selected, branch, bindCreateBranch, bound); err != nil {
-		return err
+	if bound || branch != "main" {
+		if err := ensureBucketBranch(cmd.Context(), selected, branch, bindCreateBranch, bound); err != nil {
+			return err
+		}
 	}
 	if !bound {
-		// ensureBucketBranch verified a zero-revision empty branch. Pin that
-		// base now. A peer may publish before this device's first backup.
-		if err := localruntime.PinEmptyWorkspace(cfg, selected); err != nil {
+		// Pin the empty base now. A peer may publish before our first backup.
+		if err := localruntime.PinEmptyWorkspace(cmd.Context(), cfg, selected); err != nil {
 			return err
 		}
 	}
@@ -295,31 +297,30 @@ func runConfiguredPlanOperation(cmd *cobra.Command, operation string, selectors 
 		Plans: append([]string(nil), selectors...), Message: backupMessage,
 		MergeConflicts: operation == "sync" && syncMergeConflicts,
 	}
+	var batch *clientbackup.BatchResult
+	defer func() {
+		if batch != nil {
+			printJSON(batch)
+		}
+	}()
 	for attempt := 0; attempt < 4; attempt++ {
 		result, err := invokeConfiguredPlanOperation(cmd, operation, request)
-		if err == nil {
-			if result != nil {
-				printJSON(result)
-			}
-			return nil
-		}
-		if operation != "sync" {
-			if result != nil {
-				printJSON(result)
-			}
+		if result == nil {
 			return err
 		}
-		retry, promptErr := prepareSyncRetry(cmd, &request, result)
+		if batch == nil {
+			batch = result
+		} else {
+			err = batch.ApplyRetry(result)
+		}
+		if err == nil || operation != "sync" {
+			return err
+		}
+		retry, promptErr := prepareSyncRetry(cmd, &request, batch)
 		if promptErr != nil {
-			if result != nil {
-				printJSON(result)
-			}
 			return promptErr
 		}
 		if !retry {
-			if result != nil {
-				printJSON(result)
-			}
 			return err
 		}
 	}
@@ -417,12 +418,16 @@ func prepareSyncRetryWithConfirm(
 		return false, err
 	}
 	var roots *application.Roots
-	trusted := false
+	var trustPlans []string
 	observed := make(map[string]string)
 	for _, failure := range result.Failures {
 		if failure.TrustAlias == "" || failure.ObservedRoot == "" {
 			continue
 		}
+		if failure.PlanID == "" {
+			return false, fmt.Errorf("missing plan ID for root confirmation")
+		}
+		trustPlans = append(trustPlans, failure.PlanID)
 		if previous, exists := observed[failure.TrustAlias]; exists {
 			if previous != failure.ObservedRoot {
 				return false, fmt.Errorf(
@@ -470,32 +475,37 @@ func prepareSyncRetryWithConfirm(
 				return false, err
 			}
 		}
-		trusted = true
 	}
-	if trusted {
+	if len(trustPlans) != 0 {
+		request.Plans = trustPlans
+		request.ExpectedConflicts = nil
 		return true, nil
 	}
-	if request.MergeConflicts {
+	if request.MergeConflicts || request.ExpectedConflicts != nil {
 		return false, nil
 	}
-	var mergePlans []string
+	var mergePlans, descriptions []string
+	versions := make(map[string]string)
 	for _, failure := range result.Failures {
-		if !failure.MergeAvailable {
+		if !failure.MergeAvailable || failure.ConflictVersion == "" || failure.PlanID == "" {
 			continue
 		}
-		mergePlans = append(mergePlans, fmt.Sprintf("%s (%s)", failure.PlanName, failure.ConflictBranch))
+		mergePlans = append(mergePlans, failure.PlanID)
+		versions[failure.PlanID] = failure.ConflictVersion
+		descriptions = append(descriptions, fmt.Sprintf("%s (%s)", failure.PlanName, failure.ConflictBranch))
 	}
 	if len(mergePlans) == 0 {
 		return false, nil
 	}
 	accepted, err := confirm(fmt.Sprintf(
 		"%d Plan conflict(s) could not be merged by the Gateway and were preserved at %s. Attempt local three-way merge for all of them?",
-		len(mergePlans), strings.Join(mergePlans, ", "),
+		len(mergePlans), strings.Join(descriptions, ", "),
 	))
 	if err != nil || !accepted {
 		return false, err
 	}
-	request.MergeConflicts = true
+	request.Plans = mergePlans
+	request.ExpectedConflicts = versions
 	return true, nil
 }
 
@@ -529,23 +539,37 @@ func normalizeCLIPlanBranch(value string) (string, error) {
 }
 
 type scheduledAttempt struct {
-	revision time.Time
-	next     time.Time
-	failed   bool
-	watch    *workspace.Watch
+	profile       policy.Profile
+	nextRefresh   time.Time
+	revision      time.Time
+	next          time.Time
+	failed        bool
+	watch         *workspace.Watch
+	refs          *localruntime.PlanRefWatch
+	remoteChanged bool
 }
 
-// Local events may shorten a successful polling interval. They must never
+func (a *scheduledAttempt) close() {
+	a.refs.Close()
+	a.watch.Close()
+}
+
+// Local or remote events may shorten a successful polling interval. They must never
 // defeat the scheduler's persisted retry backoff or its in-memory error delay.
 func (a *scheduledAttempt) due(now time.Time) bool {
-	return !now.Before(a.next) || (!a.failed && a.watch.Changed())
+	return !now.Before(a.next) || (!a.failed && (a.remoteChanged || a.watch.Changed()))
+}
+
+// Read-only discovery can continue during backoff without retrying a write.
+func (a *scheduledAttempt) refreshDue(now time.Time) bool {
+	return a.failed && a.profile.Observes() && (a.remoteChanged || !now.Before(a.nextRefresh))
 }
 
 func runConfiguredPlanScheduler(ctx context.Context, runner clientbackup.PlanRunner) {
 	nextAttempt := map[string]*scheduledAttempt{}
 	defer func() {
 		for _, attempt := range nextAttempt {
-			attempt.watch.Close()
+			attempt.close()
 		}
 	}()
 	ticker := time.NewTicker(clientbackup.ScheduleTick)
@@ -577,14 +601,24 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 		return
 	}
 	enabled := make(map[string]time.Time, len(plans))
+	profiles := make(map[string]policy.Profile, len(plans))
 	for _, plan := range plans {
-		if plan.Enabled && plan.Every > 0 {
-			enabled[plan.ID] = plan.UpdatedAt
+		if !plan.Scheduled() {
+			continue
 		}
+		profile, err := plan.ResolvePolicy(cfg.Workspace.PolicyCatalog())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "malt daemon: policy for plan %s: %v\n", plan.Name, err)
+			continue
+		}
+		if !profile.Automatic() {
+			continue
+		}
+		enabled[plan.ID], profiles[plan.ID] = plan.UpdatedAt, profile
 	}
 	for id, attempt := range nextAttempt {
-		if revision, ok := enabled[id]; !ok || !revision.Equal(attempt.revision) {
-			attempt.watch.Close()
+		if revision, ok := enabled[id]; !ok || !revision.Equal(attempt.revision) || profiles[id] != attempt.profile {
+			attempt.close()
 			delete(nextAttempt, id)
 		}
 	}
@@ -596,10 +630,11 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 		if _, ok := enabled[plan.ID]; !ok {
 			continue
 		}
+		profile := profiles[plan.ID]
 		attempt := nextAttempt[plan.ID]
 		if attempt == nil {
-			attempt = &scheduledAttempt{revision: plan.UpdatedAt}
-			if plan.Watch {
+			attempt = &scheduledAttempt{revision: plan.UpdatedAt, profile: profile}
+			if profile.WatchesFiles() {
 				roots := make([]string, len(plan.Bindings))
 				for i, b := range plan.Bindings {
 					roots[i] = b.Source
@@ -608,8 +643,17 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 			}
 			nextAttempt[plan.ID] = attempt
 		}
+		if profile.Fetch == "subscribe" {
+			if !attempt.refs.Matches(cfg) {
+				attempt.refs.Close()
+				attempt.refs = localruntime.WatchPlanRefs(ctx, cfg, plan)
+			}
+			if attempt.refs.Take() {
+				attempt.remoteChanged = true
+			}
+		}
 		now := time.Now().UTC()
-		if !attempt.due(now) {
+		if !attempt.due(now) && !attempt.refreshDue(now) {
 			continue
 		}
 		history, err := clientbackup.NewHistory(planHistoryPath(cfg, plan.ID))
@@ -626,12 +670,24 @@ func runConfiguredPlanSchedulerTick(ctx context.Context, runner clientbackup.Pla
 		}
 		state := states[plan.ID]
 		attempt.failed = state.FailureCount > 0 && !state.LastAttemptAt.Before(plan.UpdatedAt)
-		attempt.next = clientbackup.NextScheduledAttempt(plan, state)
+		attempt.next = clientbackup.NextScheduledAttempt(plan, state, profile)
+		event := policy.Event{Timer: !now.Before(attempt.next), Local: attempt.watch.Changed(), Remote: attempt.remoteChanged}
 		if !attempt.due(now) {
+			if !attempt.refreshDue(now) {
+				continue
+			}
+			event.TrackingOnly = true
+		}
+		attempt.remoteChanged = false
+		attempt.nextRefresh = now.Add(min(profile.Period(), 30*time.Second))
+		if event.TrackingOnly {
+			if _, err := clientbackup.RunScheduledPlan(ctx, runner, history, plan, state, profile, event); err != nil {
+				fmt.Fprintf(os.Stderr, "malt daemon: refresh refs for %s: %v\n", plan.Name, err)
+			}
 			continue
 		}
 		runCtx, finish := attempt.watch.Begin(ctx, now)
-		next, err := clientbackup.RunScheduledPlan(runCtx, runner, history, plan, state)
+		next, err := clientbackup.RunScheduledPlan(runCtx, runner, history, plan, state, profile, event)
 		finish(err == nil)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "malt daemon: scheduled plan %s failed: %v\n", plan.Name, err)

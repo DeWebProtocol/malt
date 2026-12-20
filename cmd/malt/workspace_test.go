@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -9,10 +11,75 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dewebprotocol/malt-client/application/backup"
 	"github.com/dewebprotocol/malt-client/internal/config"
 	"github.com/dewebprotocol/malt-client/internal/keyring"
+	cid "github.com/ipfs/go-cid"
 	"github.com/spf13/cobra"
 )
+
+func TestWorkspaceMergeRequiresConflictVersion(t *testing.T) {
+	cmd := newWorkspaceCommand()
+	cmd.SilenceUsage, cmd.SilenceErrors = true, true
+	cmd.SetArgs([]string{"merge", "docs"})
+	if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), `"expect"`) {
+		t.Fatalf("missing conflict version: %v", err)
+	}
+}
+
+func TestWorkspacePublicationPreservesReceiptAndNextStep(t *testing.T) {
+	for _, tc := range []struct {
+		status, action string
+	}{
+		{"fast_forward", "accept"},
+		{"merged", "accept-observed"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			var out bytes.Buffer
+			cmd := &cobra.Command{}
+			cmd.SetOut(&out)
+			result := &backup.Result{PlanID: "docs"}
+			result.Push.Result.Status = tc.status
+			result.Push.Result.Commit.ID = "c1"
+			root := &backup.UnacceptedRootError{
+				Alias: "backup:bkt_docs:main", Observed: cid.MustParse("bafkqaaa"),
+				CandidateRecorded: tc.action == "accept",
+			}
+			err := writeWorkspacePublication(cmd, result, root)
+			if !errors.Is(err, backup.ErrUnacceptedRoot) || !errors.Is(err, root) {
+				t.Fatalf("lost checkout error: %v", err)
+			}
+			got := err.Error()
+			if !strings.Contains(got, "published ("+tc.status+")") ||
+				!strings.Contains(got, "malt root "+tc.action+" "+root.Alias+" "+root.Observed.String()) ||
+				!strings.Contains(got, "malt workspace pull docs") || strings.Contains(got, "rerun") {
+				t.Fatalf("incorrect recovery instructions: %s", got)
+			}
+			var receipt backup.Result
+			if err := json.Unmarshal(out.Bytes(), &receipt); err != nil || receipt.Push.Result.Status != tc.status || receipt.Push.Result.Commit.ID != "c1" {
+				t.Fatalf("lost published commit: %s, %v", out.String(), err)
+			}
+		})
+	}
+}
+
+func TestWorkspacePublicationRequiresReceipt(t *testing.T) {
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	for _, result := range []*backup.Result{nil, {PlanID: "docs", Pending: true}} {
+		err := writeWorkspacePublication(cmd, result, backup.ErrPendingWorkspace)
+		if !errors.Is(err, backup.ErrPendingWorkspace) || strings.Contains(err.Error(), "published") || out.Len() != 0 {
+			t.Fatalf("reported an unacknowledged push: %s %v", out.String(), err)
+		}
+	}
+	result := &backup.Result{PlanID: "docs"}
+	result.Push.Result.Status = "branched"
+	err := writeWorkspacePublication(cmd, result, backup.ErrBackupConflict)
+	if !errors.Is(err, backup.ErrBackupConflict) || !strings.Contains(out.String(), `"branched"`) || strings.Contains(err.Error(), "workspace pull") {
+		t.Fatalf("lost conflict receipt: %s %v", out.String(), err)
+	}
+}
 
 func TestBoundWorkspaceUsesBucketFormatWithoutKeyringFallback(t *testing.T) {
 	for _, tc := range []struct {
@@ -53,8 +120,8 @@ func TestBoundWorkspaceUsesBucketFormatWithoutKeyringFallback(t *testing.T) {
 					data = `{"buckets":[` + metadata + `]}`
 				case "/v1/buckets/docs":
 					data = metadata
-				case "/v1/buckets/docs/head":
-					data = `{"bucket_id":"docs","name":"main","kind":"main","state":"open","revision":0}`
+				case "/v1/buckets/docs/branches":
+					data = `{"revision":1,"default_branch":"main","branches":[{"bucket_id":"docs","name":"main","kind":"main","state":"open","revision":0}]}`
 				default:
 					t.Fatalf("unexpected request %s", req.URL)
 				}

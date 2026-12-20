@@ -156,9 +156,8 @@ func scanPlaintextTree(ctx context.Context, root string) (map[string]*treeNode, 
 		return result, nil
 	}
 	info, err := os.Lstat(root)
-	if os.IsNotExist(err) {
-		return result, nil
-	}
+	// A missing input is not a user's decision to delete every file. An
+	// intentionally empty result is represented by an existing directory.
 	if err != nil {
 		return nil, err
 	}

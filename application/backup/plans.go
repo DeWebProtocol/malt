@@ -18,6 +18,7 @@ import (
 	"github.com/dewebprotocol/malt-client/internal/filelock"
 	"github.com/dewebprotocol/malt-client/internal/securefile"
 	"github.com/dewebprotocol/malt-client/internal/strictjson"
+	"github.com/dewebprotocol/malt-client/policy"
 )
 
 const planStoreVersion = 1
@@ -29,26 +30,28 @@ type Schedule struct {
 	Every   time.Duration
 	Enabled bool
 	Message string
-	Watch   bool
+	Profile string
+	Catalog policy.Catalog
 }
 
 // Plan is one complete backup and restore history on a writable Bucket branch.
 // Bindings within a Plan are published together and restored together.
 type Plan struct {
-	Layout     string        `json:"layout,omitempty"`
-	Encryption string        `json:"encryption,omitempty"`
-	ID         string        `json:"id"`
-	Name       string        `json:"name"`
-	BucketID   string        `json:"bucket_id"`
-	BucketName string        `json:"bucket_name,omitempty"`
-	Branch     string        `json:"branch"`
-	Bindings   []Binding     `json:"bindings"`
-	Watch      bool          `json:"watch,omitempty"`
-	Every      time.Duration `json:"every,omitempty"`
-	Enabled    bool          `json:"enabled"`
-	Message    string        `json:"message,omitempty"`
-	CreatedAt  time.Time     `json:"created_at"`
-	UpdatedAt  time.Time     `json:"updated_at"`
+	Layout     string         `json:"layout,omitempty"`
+	Encryption string         `json:"encryption,omitempty"`
+	ID         string         `json:"id"`
+	Name       string         `json:"name"`
+	BucketID   string         `json:"bucket_id"`
+	BucketName string         `json:"bucket_name,omitempty"`
+	Branch     string         `json:"branch"`
+	Bindings   []Binding      `json:"bindings"`
+	Profile    string         `json:"profile,omitempty"`
+	Overrides  policy.Options `json:"overrides,omitzero"`
+	Every      time.Duration  `json:"every,omitempty"`
+	Enabled    bool           `json:"enabled"`
+	Message    string         `json:"message,omitempty"`
+	CreatedAt  time.Time      `json:"created_at"`
+	UpdatedAt  time.Time      `json:"updated_at"`
 }
 
 // Binding maps one local directory to one user-visible path name and one
@@ -106,7 +109,7 @@ func NewRestorePlan(bucketID, bucketName, branch string) (Plan, error) {
 	now := time.Now().UTC()
 	return Plan{
 		ID: id, Name: name, BucketID: bucketID, BucketName: bucketName,
-		Branch: branch, Enabled: true, CreatedAt: now, UpdatedAt: now,
+		Branch: branch, CreatedAt: now, UpdatedAt: now,
 	}, nil
 }
 
@@ -288,7 +291,7 @@ func (s *PlanStore) Bind(request BindRequest) (Plan, Binding, error) {
 			plan = Plan{
 				ID: id, Name: name, BucketID: request.BucketID, BucketName: request.BucketName,
 				Layout: request.Layout, Encryption: request.Encryption,
-				Branch: branch, Enabled: true, CreatedAt: now,
+				Branch: branch, CreatedAt: now,
 			}
 		}
 		for _, existing := range plan.Bindings {
@@ -321,29 +324,24 @@ func (s *PlanStore) Bind(request BindRequest) (Plan, Binding, error) {
 	return result, binding, err
 }
 
+// SetSchedule changes timing without changing an existing workspace's
+// publication permissions. --watch explicitly selects the sync-drive profile.
 func (s *PlanStore) SetSchedule(selector string, schedule Schedule) (Plan, error) {
-	if schedule.Every <= 0 {
-		return Plan{}, fmt.Errorf("backup schedule interval must be positive")
+	if schedule.Every != 0 && schedule.Every < ScheduleTick {
+		return Plan{}, fmt.Errorf("schedule interval must be at least %s", ScheduleTick)
 	}
-	if schedule.Watch && schedule.Every < ScheduleTick {
-		return Plan{}, fmt.Errorf("watch interval must be at least %s", ScheduleTick)
-	}
-	var result Plan
-	err := s.withFile(true, func(value *planFile) error {
-		id, plan, err := selectPlan(value.Plans, selector)
-		if err != nil {
-			return err
+	return s.configure(selector, schedule.Catalog, func(p *Plan) {
+		if schedule.Profile != "" && schedule.Profile != p.Profile {
+			p.Profile, p.Overrides, p.Every = schedule.Profile, policy.Options{}, 0
+		} else if p.Profile == "" {
+			p.Profile = policy.Backup
 		}
-		plan.Every = schedule.Every
-		plan.Enabled = schedule.Enabled
-		plan.Watch = schedule.Watch
-		plan.Message = strings.TrimSpace(schedule.Message)
-		plan.UpdatedAt = time.Now().UTC()
-		value.Plans[id] = plan
-		result = clonePlan(plan)
-		return nil
+		if schedule.Every != 0 {
+			p.Every = schedule.Every
+		}
+		p.Enabled = schedule.Enabled
+		p.Message = strings.TrimSpace(schedule.Message)
 	})
-	return result, err
 }
 
 // ImportRestored registers a Plan reconstructed from an authenticated,
@@ -394,7 +392,6 @@ func (s *PlanStore) ClearSchedule(selector string) (Plan, error) {
 		if err != nil {
 			return err
 		}
-		plan.Watch = false
 		plan.Every = 0
 		plan.Enabled = false
 		plan.Message = ""
@@ -542,7 +539,10 @@ func validatePlan(plan Plan) error {
 		return fmt.Errorf("a UnixFS Bucket maps its root to one working directory")
 	}
 
-	if plan.Watch && plan.Every < ScheduleTick {
+	if err := plan.Overrides.Validate(); err != nil {
+		return err
+	}
+	if plan.Every != 0 && plan.Every < ScheduleTick {
 		return fmt.Errorf("watch interval must be at least %s", ScheduleTick)
 	}
 	if plan.ID == "" || plan.BucketID == "" || plan.Name == "" || plan.Branch == "" || plan.CreatedAt.IsZero() {

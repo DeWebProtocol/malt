@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dewebprotocol/malt-client/policy"
 )
 
 type batchTestEnvironment struct {
@@ -32,21 +34,38 @@ func (e *batchTestEnvironment) PlanService(plan Plan) (PlanOperations, error) {
 	if err := e.buildErr[plan.ID]; err != nil {
 		return nil, err
 	}
-	return e.services[plan.ID], nil
+	s := e.services[plan.ID]
+	s.profile, _ = plan.ResolvePolicy(policy.Catalog{})
+	return s, nil
 }
 
 type batchTestService struct {
+	profile      policy.Profile
 	backupResult *Result
 	backupErr    error
 	syncResult   *Result
 	syncErr      error
 	calls        []string
 	merge        []bool
+	expected     []string
 	watch        []bool
 	closes       int
 	closeErr     error
 }
 
+func (s *batchTestService) Policy() policy.Profile { return s.profile }
+func (s *batchTestService) Fetch(context.Context) (FetchResult, error) {
+	s.calls = append(s.calls, "fetch")
+	return FetchResult{}, nil
+}
+func (s *batchTestService) Pull(context.Context) (*Result, error) {
+	s.calls = append(s.calls, "pull")
+	return s.syncResult, s.syncErr
+}
+func (s *batchTestService) ScheduledCommit(context.Context, string) (*Result, error) {
+	s.calls = append(s.calls, "commit")
+	return s.backupResult, s.backupErr
+}
 func (s *batchTestService) Close() error {
 	s.closes++
 	return s.closeErr
@@ -60,6 +79,7 @@ func (s *batchTestService) Backup(_ context.Context, message string) (*Result, e
 func (s *batchTestService) SyncWithOptions(_ context.Context, message string, opts SyncOptions) (*Result, error) {
 	s.calls = append(s.calls, "sync:"+message)
 	s.merge = append(s.merge, opts.MergeConflicts)
+	s.expected = append(s.expected, opts.ExpectedConflict)
 	s.watch = append(s.watch, opts.Watch)
 	return s.syncResult, s.syncErr
 }
@@ -129,6 +149,67 @@ func TestBatchRunnerSharesSelectionAndExecutionAcrossBackupAndSync(t *testing.T)
 	}
 }
 
+func TestBatchRunnerRequiresExactConflictConfirmationsBeforeRunningAnyPlan(t *testing.T) {
+	one, two := &batchTestService{}, &batchTestService{}
+	env := &batchTestEnvironment{
+		plans:    []Plan{{ID: "one"}, {ID: "two"}},
+		services: map[string]*batchTestService{"one": one, "two": two},
+	}
+	runner, err := NewBatchRunner(BatchRunnerOptions{OpenEnvironment: func() (BatchEnvironment, error) { return env, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"one", "two"}
+	versions := map[string]string{"one": "X", "two": "Y"}
+	for _, request := range []PlanRequest{
+		{ExpectedConflicts: versions},
+		{Plans: ids, ExpectedConflicts: map[string]string{"one": "X"}},
+		{Plans: ids, ExpectedConflicts: map[string]string{"one": "X", "other": "Y"}},
+		{Plans: ids, ExpectedConflicts: map[string]string{"one": "X", "two": ""}},
+		{Plans: ids, ExpectedConflicts: versions, MergeConflicts: true},
+	} {
+		if _, err := runner.SyncPlans(t.Context(), request); err == nil {
+			t.Fatalf("accepted invalid confirmation %+v", request)
+		}
+	}
+	approved := PlanRequest{Plans: ids, ExpectedConflicts: versions}
+	if _, err := runner.BackupPlans(t.Context(), approved); err == nil {
+		t.Fatal("backup ignored conflict confirmations")
+	}
+	if len(one.calls)+len(two.calls) != 0 {
+		t.Fatalf("ran plans before validating all confirmations: %v %v", one.calls, two.calls)
+	}
+	if _, err := runner.SyncPlans(t.Context(), approved); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(one.expected, []string{"X"}) || !reflect.DeepEqual(two.expected, []string{"Y"}) {
+		t.Fatalf("wrong confirmation versions: %v %v", one.expected, two.expected)
+	}
+}
+
+func TestBatchResultApplyRetryPreservesOtherPlansAndPartialReceipts(t *testing.T) {
+	result := BatchResult{
+		Operation: "sync",
+		Runs:      []PlanRun{{PlanID: "mirror"}, {PlanID: "docs"}},
+		Failures:  []PlanFailure{{PlanID: "docs", Conflict: true}, {PlanID: "offline", Error: "unreachable"}},
+	}
+	err := result.ApplyRetry(&BatchResult{Runs: []PlanRun{{PlanID: "docs"}}})
+	var batchErr *BatchError
+	if !errors.As(err, &batchErr) || len(batchErr.Failures) != 1 || batchErr.Failures[0].PlanID != "offline" {
+		t.Fatalf("successful merge hid an unrelated error: %+v %v", result, err)
+	}
+	if got := planRunIDs(result.Runs); !reflect.DeepEqual(got, []string{"mirror", "docs", "docs"}) {
+		t.Fatalf("lost earlier receipts: %v", got)
+	}
+	if err := result.ApplyRetry(&BatchResult{Failures: []PlanFailure{{PlanID: "offline", Error: "canceled"}}}); err == nil ||
+		len(result.Failures) != 1 || result.Failures[0].Error != "canceled" {
+		t.Fatalf("retry did not replace the earlier failure: %+v %v", result, err)
+	}
+	if err := result.ApplyRetry(&BatchResult{Runs: []PlanRun{{PlanID: "offline"}}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBatchRunnerReportsPlanServiceCloseFailure(t *testing.T) {
 	plan := Plan{ID: "one", Name: "documents", BucketID: "bucket-one", Branch: "main"}
 	closeFailure := errors.New("release transport")
@@ -148,7 +229,7 @@ func TestBatchRunnerReportsPlanServiceCloseFailure(t *testing.T) {
 
 func TestBatchRunnerReturnsPartialRunsAndTypedFailures(t *testing.T) {
 	plan := Plan{ID: "one", Name: "documents", BucketID: "bucket-one", Branch: "main"}
-	conflict := &ConflictError{Plan: plan.ID, Branch: "conflicts/local"}
+	conflict := &ConflictError{Plan: plan.ID, Branch: "conflicts/local", ConflictVersion: "X"}
 	service := &batchTestService{backupResult: &Result{PlanID: plan.ID}, backupErr: conflict}
 	environment := &batchTestEnvironment{
 		plans: []Plan{plan}, services: map[string]*batchTestService{plan.ID: service}, buildErr: map[string]error{},
@@ -171,7 +252,7 @@ func TestBatchRunnerReturnsPartialRunsAndTypedFailures(t *testing.T) {
 		t.Fatalf("partial result = %#v, want one run and one failure", result)
 	}
 	failure := result.Failures[0]
-	if !failure.Conflict || !failure.MergeAvailable || failure.ConflictBranch != "conflicts/local" {
+	if !failure.Conflict || !failure.MergeAvailable || failure.ConflictBranch != "conflicts/local" || failure.ConflictVersion != "X" {
 		t.Fatalf("conflict metadata = %#v", failure)
 	}
 }
