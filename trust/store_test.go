@@ -69,6 +69,58 @@ const testRoot = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
 const candidateRoot = "bafkreib6u4dvknbd5g7pp7z2ex2jvdkbo3hytm5v6hlx3q3iibgfk5j5wi"
 const secondCandidateRoot = "bafkqaaa"
 
+func TestPublicationRequiresCurrentBaseAndExactCleanup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "roots.json")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Trust("docs", testRoot, "unixfs", "", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	original := Publication{Root: candidateRoot, BaseRoot: testRoot, CommitID: "commit", PushID: "first"}
+	if err := store.RecordPublication("docs", "one", original); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordPublication("docs", "two", original); err != nil {
+		t.Fatal(err)
+	}
+	// Reclaim an orphan left between saving provenance and writing the journal.
+	next := original
+	next.PushID = "next"
+	if err := store.RecordPublication("docs", "one", next); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReleasePublication("docs", "one", original); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AcceptCandidate("docs", candidateRoot, "explicit"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordPublication("docs", "one", original); !errors.Is(err, ErrStaleCandidate) {
+		t.Fatalf("registered a stale publication: %v", err)
+	}
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := reopened.GetState("docs")
+	if err != nil || len(state.Publications) != 2 || state.Publications["one"] != next ||
+		state.Publications["two"] != original || len(state.Candidates) != 0 || state.Accepted.Root != candidateRoot {
+		t.Fatalf("incorrect pinned requests after promotion: %+v, %v", state, err)
+	}
+	if _, err := reopened.AcceptCandidate("docs", candidateRoot, "again"); !errors.Is(err, ErrCandidateNotFound) {
+		t.Fatalf("a pin became independently promotable: %v", err)
+	}
+	if err := store.ReleasePublication("docs", "one", next); err != nil {
+		t.Fatal(err)
+	}
+	state, err = reopened.GetState("docs")
+	if err != nil || len(state.Publications) != 1 || state.Publications["two"] != original {
+		t.Fatalf("release changed another source: %+v, %v", state, err)
+	}
+}
+
 func TestCandidateRequiresExplicitAcceptance(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "roots.json")
 	store, err := Open(path)

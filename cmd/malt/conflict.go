@@ -55,6 +55,7 @@ var (
 	conflictKeepLocal  bool
 	conflictKeepRemote bool
 	conflictMessage    string
+	conflictExpected   string
 )
 
 var conflictResolveCmd = &cobra.Command{
@@ -95,7 +96,7 @@ var conflictResolveCmd = &cobra.Command{
 		if err != nil {
 			return err
 		}
-		result, err := service.ResolveConflict(cmd.Context(), resolution, conflictMessage)
+		result, err := service.ResolveConflict(cmd.Context(), conflictExpected, resolution, conflictMessage)
 		if result != nil {
 			printJSON(result)
 		}
@@ -104,6 +105,8 @@ var conflictResolveCmd = &cobra.Command{
 }
 
 func init() {
+	conflictResolveCmd.Flags().StringVar(&conflictExpected, "expect", "", "Conflict version from malt conflict list")
+	_ = conflictResolveCmd.MarkFlagRequired("expect")
 	conflictResolveCmd.Flags().BoolVar(&conflictManual, "manual", false, "Install and publish the edited merged trees from the conflict checkout")
 	conflictResolveCmd.Flags().BoolVar(&conflictKeepLocal, "keep-local", false, "Keep and republish the current local working tree")
 	conflictResolveCmd.Flags().BoolVar(&conflictKeepRemote, "keep-remote", false, "Replace bindings with the locally accepted remote root")

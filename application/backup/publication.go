@@ -2,18 +2,38 @@ package backup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"github.com/dewebprotocol/malt-client/bucketsync"
 	"github.com/dewebprotocol/malt-client/internal/durablefile"
+	"github.com/dewebprotocol/malt-client/trust"
 	cid "github.com/ipfs/go-cid"
 )
 
 type frozenPublisher interface {
 	PublishFrozen(context.Context, string, cid.Cid) error
 }
+
+// A frozen snapshot requires durable provenance independent of which root
+// the user currently accepts. Other snapshot implementations never use it.
+type publicationPolicy interface {
+	RecordPublication(alias, source string, publication trust.Publication) error
+	HasPublication(alias, source string, publication trust.Publication) (bool, error)
+	ReleasePublication(alias, source string, publication trust.Publication) error
+}
+
+func (p PendingBackup) publication() trust.Publication {
+	return trust.Publication{
+		Root: p.Result.CandidateRoot, BaseRoot: p.CandidateBase,
+		CommitID: p.Result.LocalCommit, PushID: p.PushID,
+	}
+}
+
+func (s *PlanService) publicationSource() string { return s.profile() + ":" + s.plan.ID }
+
 type stashSigner interface {
 	PrepareCommit(context.Context, cid.Cid, bucketsync.Head, string, bucketsync.CommitOptions) (bucketsync.Stash, error)
 	SignStash(context.Context, bucketsync.Stash, bool) (bucketsync.Stash, error)
@@ -69,4 +89,18 @@ func (s *PlanService) cleanPublication() error {
 		return err
 	}
 	return durablefile.SyncParent(directory)
+}
+
+// The pending journal owns the pin until its durable completion, including
+// while a branched candidate is awaiting local resolution.
+func (s *PlanService) finishPublication(p PendingBackup) error {
+	if !p.Frozen {
+		return nil
+	}
+	registry, ok := s.roots.(publicationPolicy)
+	if !ok {
+		return fmt.Errorf("workspace lacks a durable publication policy")
+	}
+	alias := PlanRootAlias(s.plan.BucketID, s.plan.Branch)
+	return errors.Join(registry.ReleasePublication(alias, s.publicationSource(), p.publication()), s.cleanPublication())
 }

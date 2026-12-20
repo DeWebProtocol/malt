@@ -178,7 +178,7 @@ func TestWorkspaceRulesFilterManualMergeAdditions(t *testing.T) {
 	for name, value := range map[string]string{"value.txt": "resolved", "private.device": "local", "value.swp": "editor", "chosen.txt": "include"} {
 		requireOK(t, os.WriteFile(filepath.Join(merged, name), []byte(value), 0600))
 	}
-	result, err := d.svc.ResolveConflict(ctx, backup.ConflictManual, "manual resolution")
+	result, err := d.svc.ResolveConflict(ctx, conflictVersion(t, d), backup.ConflictManual, "manual resolution")
 	requireOK(t, err)
 	archived, err := d.svc.ArchiveTo(ctx, t.TempDir(), cid.MustParse(result.LocalRoot))
 	requireOK(t, err)

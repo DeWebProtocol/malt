@@ -463,9 +463,6 @@ func (s *PlanService) prepareLocked(ctx context.Context, message string, mode ba
 	if acceptedErr == nil && accepted.Defined() {
 		candidateBase = accepted
 	}
-	if err := s.roots.ObserveCandidate(alias, candidate, candidateBase, s.profile()+":"+s.plan.ID); err != nil {
-		return nil, fmt.Errorf("record locally verified workspace candidate %s: %w", candidate, err)
-	}
 	result := &Result{
 		PlanID: s.plan.ID, PlanName: s.plan.Name, Branch: s.plan.Branch,
 		Source: s.plan.ID, Profile: s.profile(), KeyEpoch: epoch,
@@ -488,6 +485,16 @@ func (s *PlanService) prepareLocked(ctx context.Context, message string, mode ba
 		pending.StashID, pending.PushID = signed.ID, signed.PushID
 		pending.SignedCommit, pending.CreatedAt = signed.SignedCommit, signed.CreatedAt
 		pending.Result.LocalCommit = signed.SignedCommit.ID
+		registry, ok := s.roots.(publicationPolicy)
+		if !ok {
+			return nil, fmt.Errorf("workspace lacks a durable publication policy")
+		}
+		err = registry.RecordPublication(alias, s.publicationSource(), pending.publication())
+	} else {
+		err = s.roots.ObserveCandidate(alias, candidate, candidateBase, s.publicationSource())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("record locally verified workspace candidate %s: %w", candidate, err)
 	}
 	if err := s.history.SetPending(pending); err != nil {
 		return nil, fmt.Errorf("journal backup plan candidate %s: %w", candidate, err)
@@ -523,15 +530,27 @@ func (s *PlanService) retryPending(ctx context.Context, pending PendingBackup) (
 		return nil, fmt.Errorf("decode pending backup candidate base: %w", err)
 	}
 	alias := PlanRootAlias(s.plan.BucketID, s.plan.Branch)
-	accepted, acceptedErr := s.roots.AcceptedRoot(alias)
-	if acceptedErr != nil || !accepted.Equals(candidate) {
-		found, err := s.roots.HasCandidate(alias, candidate, candidateBase)
-		if err != nil {
-			return nil, fmt.Errorf("validate locally verified pending candidate %s: %w", candidate, err)
+	_, durable := s.filesystem.(frozenPublisher)
+	if pending.Frozen != durable {
+		return nil, fmt.Errorf("%w: pending publication does not match workspace storage", ErrPendingWorkspace)
+	}
+	var verified bool
+	if pending.Frozen {
+		registry, ok := s.roots.(publicationPolicy)
+		if !ok {
+			return nil, fmt.Errorf("workspace lacks a durable publication policy")
 		}
-		if !found {
-			return nil, fmt.Errorf("%w; durable trust state has no exact pending candidate %s", ErrPendingWorkspace, candidate)
-		}
+		verified, err = registry.HasPublication(alias, s.publicationSource(), pending.publication())
+	} else if accepted, e := s.roots.AcceptedRoot(alias); e == nil && accepted.Equals(candidate) {
+		verified = true
+	} else {
+		verified, err = s.roots.HasCandidate(alias, candidate, candidateBase)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("validate locally verified pending candidate %s: %w", candidate, err)
+	}
+	if !verified {
+		return nil, fmt.Errorf("%w; durable trust state has no exact pending candidate %s", ErrPendingWorkspace, candidate)
 	}
 	return s.publishCommit(ctx, pending, true, false)
 }
@@ -635,12 +654,7 @@ func (s *PlanService) publishCommit(ctx context.Context, pending PendingBackup, 
 	if err := s.history.CompletePending(candidate.String(), s.plan.ID, result); err != nil {
 		return &result, err
 	}
-	if pending.Frozen {
-		if err := s.cleanPublication(); err != nil {
-			return &result, err
-		}
-	}
-	return &result, nil
+	return &result, s.finishPublication(pending)
 }
 
 func (s *PlanService) bindingFingerprints(ctx context.Context) (map[string]string, error) {

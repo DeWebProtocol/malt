@@ -93,6 +93,11 @@ format rejects the retired `watch` field without migration. The separate
 
 ### Offline edits
 
+Before upgrading from a pre-release build that did not record pending
+publications in the trust store, push outstanding local commits and resolve
+any preserved local conflicts with that build. The new client requires
+the original publication record and cannot reconstruct it from a Root.
+
 With `offline=coalesce`, the default for automatic backups and sync drives,
 an unreachable signing identity service leaves edits in the working tree.
 After reconnecting, the next attempt scans the latest contents. With
@@ -104,6 +109,10 @@ online. A failed signature leaves no new commit queued for publication.
 Once a commit is frozen, later edits stay in the working tree. A lost
 response or a profile change cannot replace the pending snapshot or change
 its signed merge policy. Publication rechecks the signed author's identity.
+The trust store retains the verified candidate, original verification
+base, signed commit ID and Push ID for that pending operation. Accepting
+another Root cannot rebase or erase the pending commit. The publication
+record cannot authorize a checkout.
 
 ## Local operations
 
@@ -147,6 +156,10 @@ malt workspace push documents
 - `malt backup` combines commit and push. `malt sync` also reconciles the
   remote Head. The one-way backup profile blocks pull and two-way sync.
   In a mirror, sync performs a pull and publication is disabled.
+  During interactive sync, accepting a Root retries only the affected
+  plans. Confirming a merge targets only the displayed conflicts. The
+  final `runs` array retains receipts from earlier attempts and
+  `failures` lists plans with outstanding errors.
 
 The local index includes filenames, file metadata and plaintext content
 identifiers. Ordinary UnixFS snapshots stage plaintext. Encrypted plans stage
@@ -350,9 +363,21 @@ using the common base, preserved local commit and accepted remote version.
 The client publishes the combined tree as a signed update to that remote
 parent. An automatic or manual merge keeps paths tracked by either parent.
 New files created while editing the merge result are subject to the local
-ignore rules. The original local branch remains available. For a previously
-preserved local conflict, run `malt workspace merge documents` explicitly
-after accepting the remote Root. This can publish a merged commit.
+ignore rules. The original local branch remains available.
+
+For a preserved local conflict, inspect `malt workspace status documents`
+or `malt conflict list` and copy the reviewed `conflict_version` into
+`VERSION`. After accepting the remote Root, run
+`malt workspace merge documents --expect "$VERSION"` to reconcile and
+publish. If the conflict or the selected branch Head changes, review
+the new status before deciding again. An update on another branch
+does not invalidate the selection.
+
+An operation can publish successfully while local checkout still needs
+approval. The CLI prints the publication receipt even when it exits
+with an error. If the receipt shows `fast_forward` or `merged` and the
+error requests approval, verify and accept the indicated Root, then
+run `malt workspace pull documents` to finish checkout.
 
 The `checkout_pending` flag in workspace status means the client still
 needs to reconcile a server merge or a newer tip observed alongside the
@@ -380,11 +405,12 @@ If paths conflict locally, run `malt conflict list` and inspect the reported
 `base`, `local`, `remote` and `merged` directories. The editable copy
 includes independent changes from both sides and starts with the local
 choice at conflicting paths. Resolve those paths in `merged` before running
-`malt conflict resolve documents --manual`. Keep the directory itself in
+`malt conflict resolve documents --manual --expect "$VERSION"`. Keep the directory itself in
 place. A missing merge directory stops resolution. A changed
 remote revision blocks a stale manual resolution. Keep your work and
-compare it with a fresh restore. Use `--keep-local` or `--keep-remote`
-only when intentionally choosing one complete version. The CLI can also
+compare it with a fresh restore. With the same `--expect` requirement,
+`--keep-local` republishes the entire current working tree and
+`--keep-remote` replaces it with the accepted remote version. The CLI can also
 request three-way reconciliation with `malt sync documents --merge`.
 If the chosen tree cannot be staged, correct the local files and rerun
 sync. The recorded parent stays fixed across a restart.

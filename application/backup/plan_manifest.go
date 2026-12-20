@@ -87,18 +87,10 @@ func (s *PlanService) manifestFingerprint() (string, error) {
 	return hex.EncodeToString(digest[:]), nil
 }
 
-func (s *PlanService) acceptedObservedRoot(ctx context.Context, localCandidate cid.Cid) (cid.Cid, error) {
+func (s *PlanService) checkObservedRoot(workspace bucketsync.Workspace, localCandidate cid.Cid) (cid.Cid, error) {
 	if s.roots == nil {
 		return cid.Undef, fmt.Errorf("backup plan trusted-root policy is not configured")
 	}
-	workspace, err := s.sync.Observe(ctx)
-	if err != nil {
-		return cid.Undef, err
-	}
-	return s.checkObservedRoot(workspace, localCandidate)
-}
-
-func (s *PlanService) checkObservedRoot(workspace bucketsync.Workspace, localCandidate cid.Cid) (cid.Cid, error) {
 	for _, stash := range workspace.Stashes {
 		if stash.Status == "pending" {
 			return cid.Undef, fmt.Errorf("%w in plan %s", ErrPendingWorkspace, s.plan.Name)
@@ -213,9 +205,10 @@ func validateDiscoveredPlanManifest(manifest planManifest, branch string) error 
 }
 
 type ConflictError struct {
-	Plan   string
-	Branch string
-	Push   bucketsync.PushOutcome
+	Plan            string
+	Branch          string
+	ConflictVersion string
+	Push            bucketsync.PushOutcome
 }
 
 func (e *ConflictError) Error() string {

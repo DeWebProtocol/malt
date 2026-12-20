@@ -27,8 +27,8 @@ type Workspace interface {
 	Push(context.Context) (*backup.Result, error)
 	Pull(context.Context) (*backup.Result, error)
 	Checkout(context.Context, bucketsync.Head) (*backup.Result, error)
-	Merge(context.Context, string) (*backup.Result, error)
-	ResolveConflict(context.Context, backup.ConflictResolution, string) (*backup.Result, error)
+	Merge(context.Context, string, string) (*backup.Result, error)
+	ResolveConflict(context.Context, string, backup.ConflictResolution, string) (*backup.Result, error)
 	CreateBranch(context.Context, string, string) (nodeapi.ObservedHead, error)
 	Close() error
 }
@@ -132,19 +132,26 @@ func workspaceAction(r *http.Request, op string) (func(Workspace) (any, error), 
 				return s.Push(ctx)
 			}
 		}, nil
-	case "commit", "merge":
+	case "commit":
 		var body struct {
 			Message string `json:"message"`
 		}
 		if err := strictjson.Decode(raw, &body); err != nil {
 			return nil, err
 		}
-		return func(s Workspace) (any, error) {
-			if op == "merge" {
-				return s.Merge(ctx, body.Message)
-			}
-			return s.Commit(ctx, body.Message)
-		}, nil
+		return func(s Workspace) (any, error) { return s.Commit(ctx, body.Message) }, nil
+	case "merge":
+		var body struct {
+			Expected string `json:"expected_conflict"`
+			Message  string `json:"message"`
+		}
+		if err := strictjson.Decode(raw, &body); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(body.Expected) == "" {
+			return nil, fmt.Errorf("merge requires the expected conflict version")
+		}
+		return func(s Workspace) (any, error) { return s.Merge(ctx, body.Expected, body.Message) }, nil
 	case "checkout":
 		var head bucketsync.Head
 		if err := strictjson.Decode(raw, &head); err != nil {
@@ -156,18 +163,24 @@ func workspaceAction(r *http.Request, op string) (func(Workspace) (any, error), 
 		return func(s Workspace) (any, error) { return s.Checkout(ctx, head) }, nil
 	case "resolve":
 		var body struct {
+			Expected   string                    `json:"expected_conflict"`
 			Resolution backup.ConflictResolution `json:"resolution"`
 			Message    string                    `json:"message"`
 		}
 		if err := strictjson.Decode(raw, &body); err != nil {
 			return nil, err
 		}
+		if strings.TrimSpace(body.Expected) == "" {
+			return nil, fmt.Errorf("resolve requires the expected conflict version")
+		}
 		switch body.Resolution {
 		case backup.ConflictManual, backup.ConflictKeepLocal, backup.ConflictKeepRemote:
 		default:
 			return nil, fmt.Errorf("choose manual, keep-local or keep-remote")
 		}
-		return func(s Workspace) (any, error) { return s.ResolveConflict(ctx, body.Resolution, body.Message) }, nil
+		return func(s Workspace) (any, error) {
+			return s.ResolveConflict(ctx, body.Expected, body.Resolution, body.Message)
+		}, nil
 	case "branch":
 		var body struct {
 			Name       string `json:"name"`

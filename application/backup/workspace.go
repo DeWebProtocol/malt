@@ -37,6 +37,7 @@ type WorkspaceStatus struct {
 	Pending         bool                 `json:"pending"`
 	CheckoutPending bool                 `json:"checkout_pending,omitempty"`
 	Conflicts       []string             `json:"conflict_branches,omitempty"`
+	ConflictVersion string               `json:"conflict_version,omitempty"`
 	Changes         []workspace.Change   `json:"changes"`
 }
 
@@ -133,6 +134,7 @@ func (s *PlanService) WorkspaceStatus(ctx context.Context) (WorkspaceStatus, err
 	state.Policy = s.Policy()
 	state.BucketID, state.Branch = s.plan.BucketID, s.plan.Branch
 	state.Base, state.Remote = refs.Base, refs.Remote
+	state.ConflictVersion = s.conflictVersion(refs)
 	state.Refs, state.RemoteConflicts = refs.Refs, refs.RemoteConflicts()
 	last, err := s.lastBackup()
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/dewebprotocol/malt-client/bucketsync"
@@ -15,8 +16,9 @@ import (
 )
 
 type SyncOptions struct {
-	MergeConflicts bool
-	Watch          bool
+	MergeConflicts   bool
+	ExpectedConflict string
+	Watch            bool
 }
 
 // Sync preserves local changes before pulling. It leaves same-binding
@@ -29,8 +31,13 @@ func (s *PlanService) Sync(ctx context.Context, message string) (*Result, error)
 // conservative plaintext three-way merge for a branched candidate, and then
 // installs only a locally accepted final branch root.
 func (s *PlanService) SyncWithOptions(ctx context.Context, message string, opts SyncOptions) (*Result, error) {
-	if opts.Watch && opts.MergeConflicts {
+	if opts.Watch && (opts.MergeConflicts || opts.ExpectedConflict != "") {
 		return nil, fmt.Errorf("watch does not accept an explicit conflict override")
+	}
+	// A confirmed retry may only reconcile the selected conflict. Running
+	// sync first could publish new edits if another process resolved it.
+	if opts.ExpectedConflict != "" {
+		return s.Merge(ctx, opts.ExpectedConflict, message)
 	}
 	profile := s.Policy()
 	if !profile.CanPublish() && !opts.MergeConflicts && profile.Pull != "never" {
@@ -69,9 +76,10 @@ func (s *PlanService) SyncWithOptions(ctx context.Context, message string, opts 
 		return result, trustErr
 	}
 	if !opts.MergeConflicts && (!opts.Watch || profile.Conflict != "merge") {
+		conflict.ConflictVersion = s.conflictVersion(refs)
 		return result, err
 	}
-	if mergeErr := s.mergeBranchedCandidate(ctx, root); mergeErr != nil {
+	if mergeErr := s.mergeBranchedCandidate(ctx, refs, root); mergeErr != nil {
 		return result, mergeErr
 	}
 	return s.syncLocked(ctx, message, syncBackup)
@@ -200,15 +208,11 @@ func (s *PlanService) installSync(ctx context.Context, root cid.Cid, target buck
 	return nil
 }
 
-func (s *PlanService) mergeBranchedCandidate(ctx context.Context, remoteRoot cid.Cid) (resultErr error) {
+func (s *PlanService) mergeBranchedCandidate(ctx context.Context, workspace bucketsync.Workspace, remoteRoot cid.Cid) (resultErr error) {
 	if existing, err := s.history.Conflict(); err != nil {
 		return err
 	} else if existing != nil {
 		return &ManualMergeError{Checkout: *existing}
-	}
-	workspace, err := s.sync.Status()
-	if err != nil {
-		return err
 	}
 	if workspace.Remote.Root != remoteRoot.String() {
 		return fmt.Errorf("accepted conflict root %s is not the latest observed branch root %s", remoteRoot, workspace.Remote.Root)
@@ -431,7 +435,7 @@ type ManualMergeError struct {
 
 func (e *ManualMergeError) Error() string {
 	return fmt.Sprintf(
-		"plan %s has plaintext conflicts checked out at %s; edit each binding's merged tree using its base/local/remote trees, then run `malt conflict resolve %s --manual`",
+		"plan %s has plaintext conflicts checked out at %s. Edit each binding's merged tree, review `malt conflict list` and run `malt conflict resolve %s --manual --expect <conflict_version>`",
 		e.Checkout.PlanID, e.Checkout.Path, e.Checkout.PlanID,
 	)
 }
@@ -439,6 +443,8 @@ func (e *ManualMergeError) Error() string {
 func (e *ManualMergeError) Unwrap() error { return ErrBackupConflict }
 
 type ConflictStatus struct {
+	ConflictVersion string             `json:"conflict_version,omitempty"`
+	Remote          bucketsync.Head    `json:"remote"`
 	RemoteConflicts []string           `json:"remote_conflict_branches,omitempty"`
 	PlanID          string             `json:"plan_id"`
 	PlanName        string             `json:"plan_name"`
@@ -449,11 +455,17 @@ type ConflictStatus struct {
 }
 
 func (s *PlanService) ConflictStatus() (ConflictStatus, error) {
+	unlock, err := s.lockWorkspace()
+	if err != nil {
+		return ConflictStatus{}, err
+	}
+	defer unlock()
 	workspace, err := s.sync.Status()
 	if err != nil {
 		return ConflictStatus{}, err
 	}
 	status := ConflictStatus{
+		ConflictVersion: s.conflictVersion(workspace), Remote: workspace.Remote,
 		RemoteConflicts: workspace.RemoteConflicts(),
 		PlanID:          s.plan.ID, PlanName: s.plan.Name, BucketID: s.plan.BucketID, Branch: s.plan.Branch,
 	}
@@ -470,6 +482,46 @@ func (s *PlanService) ConflictStatus() (ConflictStatus, error) {
 	return status, nil
 }
 
+// A confirmation belongs to a single preserved candidate and the selected
+// branch tip. Changing another branch in the Bucket does not invalidate it.
+// This is a comparison token, never proof of local trust or authorization.
+func (s *PlanService) conflictVersion(refs bucketsync.Workspace) string {
+	if len(refs.Stashes) != 1 || refs.Stashes[0].Status != "branched" {
+		return ""
+	}
+	stash, head := refs.Stashes[0], refs.Remote
+	if stash.ID == "" || stash.CandidateRoot == "" || head.CommitID == "" || head.Root == "" || head.Revision == 0 {
+		return ""
+	}
+	return combinedFingerprint(map[string]string{
+		"plan": s.plan.ID, "bucket": s.plan.BucketID, "branch": s.plan.Branch,
+		"stash": stash.ID, "candidate": stash.CandidateRoot,
+		"commit": head.CommitID, "root": head.Root, "revision": strconv.FormatUint(head.Revision, 10),
+	})
+}
+
+// Call under lockWorkspace. Reject stale local choices before contacting the
+// remote, then refresh and check again before using any mutation path.
+func (s *PlanService) selectedConflict(ctx context.Context, expected string) (bucketsync.Workspace, cid.Cid, error) {
+	stale := fmt.Errorf("%w: conflict or branch head changed, refresh workspace status and review the conflict again", ErrBackupConflict)
+	refs, err := s.sync.Status()
+	if err != nil {
+		return refs, cid.Undef, err
+	}
+	if expected == "" || expected != s.conflictVersion(refs) {
+		return refs, cid.Undef, stale
+	}
+	refs, err = s.sync.Observe(ctx)
+	if err != nil {
+		return refs, cid.Undef, err
+	}
+	if expected != s.conflictVersion(refs) {
+		return refs, cid.Undef, errors.Join(stale, s.recordTrackingHead(refs.Remote))
+	}
+	root, err := s.checkObservedRoot(refs, cid.Undef)
+	return refs, root, err
+}
+
 type ConflictResolution string
 
 const (
@@ -480,6 +532,7 @@ const (
 
 func (s *PlanService) ResolveConflict(
 	ctx context.Context,
+	expected string,
 	resolution ConflictResolution,
 	message string,
 ) (*Result, error) {
@@ -501,22 +554,11 @@ func (s *PlanService) ResolveConflict(
 		return nil, err
 	}
 	defer unlock()
-	refs, err := s.sync.Status()
+	refs, root, err := s.selectedConflict(ctx, expected)
 	if err != nil {
 		return nil, err
 	}
-	stash := firstBranchedStash(refs)
-	if stash == nil || len(refs.Stashes) != 1 {
-		return nil, fmt.Errorf("plan %s requires exactly one unresolved conflict", s.plan.Name)
-	}
-	refs, err = s.sync.Observe(ctx)
-	if err != nil {
-		return nil, err
-	}
-	root, err := s.checkObservedRoot(refs, cid.Undef)
-	if err != nil {
-		return nil, err
-	}
+	stash := &refs.Stashes[0]
 	checkout, err := s.history.Conflict()
 	if err != nil {
 		return nil, err

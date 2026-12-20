@@ -199,7 +199,7 @@ func TestWorkspaceMergePreservesLocallyAddedBinding(t *testing.T) {
 	requireOK(t, err)
 	_, err = d.roots.AcceptObserved(d.alias(), cid.MustParse(r.LocalRoot), "unixfs", "", "test")
 	requireOK(t, err)
-	merged, err := d.svc.Merge(ctx, "combine")
+	merged, err := d.svc.Merge(ctx, conflictVersion(t, d), "combine")
 	if !errors.Is(err, backup.ErrUnacceptedRoot) || merged == nil || merged.Push.Result.Status != "fast_forward" {
 		t.Fatalf("merge failed: %v, %+v", err, merged)
 	}

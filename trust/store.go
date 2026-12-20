@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -45,6 +46,28 @@ type CandidateRoot struct {
 	ObservedAt time.Time `json:"observed_at"`
 }
 
+// Publication binds one verified local candidate to the signed request
+// waiting for a receipt. A publication is never selectable or promotable.
+type Publication struct {
+	Root     string `json:"root"`
+	BaseRoot string `json:"base_root,omitempty"`
+	CommitID string `json:"commit_id"`
+	PushID   string `json:"push_id"`
+}
+
+func (p Publication) validate() error {
+	if strings.TrimSpace(p.CommitID) == "" || strings.TrimSpace(p.PushID) == "" {
+		return fmt.Errorf("pending publication identity is incomplete")
+	}
+	if root, err := canonicalCID(p.Root); err != nil || p.Root != root {
+		return fmt.Errorf("invalid pending publication root")
+	}
+	if base, err := canonicalOptionalCID(p.BaseRoot); err != nil || p.BaseRoot != base {
+		return fmt.Errorf("invalid pending publication base")
+	}
+	return nil
+}
+
 // AcceptedRootState is the only authoritative root state used by local reads.
 type AcceptedRootState struct {
 	Root         string    `json:"root"`
@@ -69,12 +92,13 @@ type ObservedHead struct {
 // RootState is the v2 persisted trust-plane model. Accepted may be nil when a
 // runtime has observed a dataset before the user establishes initial trust.
 type RootState struct {
-	Alias         string             `json:"alias"`
-	Profile       string             `json:"profile,omitempty"`
-	Gateway       string             `json:"gateway,omitempty"`
-	Accepted      *AcceptedRootState `json:"accepted,omitempty"`
-	Candidates    []CandidateRoot    `json:"candidates,omitempty"`
-	ObservedHeads []ObservedHead     `json:"observed_heads,omitempty"`
+	Alias         string                 `json:"alias"`
+	Profile       string                 `json:"profile,omitempty"`
+	Gateway       string                 `json:"gateway,omitempty"`
+	Accepted      *AcceptedRootState     `json:"accepted,omitempty"`
+	Candidates    []CandidateRoot        `json:"candidates,omitempty"`
+	Publications  map[string]Publication `json:"publications,omitempty"`
+	ObservedHeads []ObservedHead         `json:"observed_heads,omitempty"`
 }
 
 type state struct {
@@ -213,6 +237,25 @@ func (s *Store) Trust(alias, root, profile, gateway, source string) (RootState, 
 }
 
 func (s *Store) AddCandidate(alias, root, baseRoot, source string) (RootState, error) {
+	return s.addCandidate(alias, root, baseRoot, source, nil)
+}
+
+// RecordPublication atomically checks the accepted base, records the
+// ordinary candidate and pins independent provenance for the outbox. The
+// caller owns the branch lease and has checked there is no pending journal.
+// Replacing one slot per source reclaims a crash before the journal was saved.
+func (s *Store) RecordPublication(alias, source string, p Publication) error {
+	if strings.TrimSpace(source) == "" {
+		return fmt.Errorf("pending publication requires a source")
+	}
+	if err := p.validate(); err != nil {
+		return err
+	}
+	_, err := s.addCandidate(alias, p.Root, p.BaseRoot, source, &p)
+	return err
+}
+
+func (s *Store) addCandidate(alias, root, baseRoot, source string, publication *Publication) (RootState, error) {
 	alias = normalizeAlias(alias)
 	if alias == "" {
 		return RootState{}, fmt.Errorf("candidate alias is empty")
@@ -244,18 +287,40 @@ func (s *Store) AddCandidate(alias, root, baseRoot, source string) (RootState, e
 	} else if canonicalBaseRoot != value.Accepted.Root {
 		return RootState{}, fmt.Errorf("%w: candidate base %q, accepted root %s", ErrStaleCandidate, canonicalBaseRoot, value.Accepted.Root)
 	}
-	if value.Accepted != nil && canonicalRoot == value.Accepted.Root {
+	if publication != nil {
+		if value.Publications == nil {
+			value.Publications = make(map[string]Publication)
+		}
+		value.Publications[source] = *publication
+	}
+	if value.Accepted == nil || canonicalRoot != value.Accepted.Root {
+		value.Candidates = removeCandidate(value.Candidates, canonicalRoot)
+		value.Candidates = append(value.Candidates, CandidateRoot{
+			Root: canonicalRoot, BaseRoot: canonicalBaseRoot, Source: source, ObservedAt: time.Now().UTC(),
+		})
+	} else if publication == nil {
 		return cloneRootState(value), nil
 	}
-	value.Candidates = removeCandidate(value.Candidates, canonicalRoot)
-	value.Candidates = append(value.Candidates, CandidateRoot{
-		Root: canonicalRoot, BaseRoot: canonicalBaseRoot, Source: source, ObservedAt: time.Now().UTC(),
-	})
 	s.state.Roots[alias] = value
 	if err := s.writeLocked(); err != nil {
 		return RootState{}, err
 	}
 	return cloneRootState(value), nil
+}
+
+// ReleasePublication is safe to retry after completion. An old cleanup
+// cannot remove a newer request or change the user's trust decisions.
+func (s *Store) ReleasePublication(alias, source string, publication Publication) error {
+	alias = normalizeAlias(alias)
+	return s.withLockedState(func() error {
+		value := s.state.Roots[alias]
+		if current, ok := value.Publications[source]; !ok || current != publication {
+			return nil
+		}
+		delete(value.Publications, source)
+		s.state.Roots[alias] = value
+		return s.writeLocked()
+	})
 }
 
 func (s *Store) ObserveHead(alias string, observation ObservedHead) (RootState, error) {
@@ -511,6 +576,14 @@ func normalizeRootState(alias string, value RootState) (RootState, error) {
 		return RootState{}, fmt.Errorf("trust-store alias %q contains mismatched identity %q", alias, value.Alias)
 	}
 	value.Alias = alias
+	for source, publication := range value.Publications {
+		if strings.TrimSpace(source) == "" {
+			return RootState{}, fmt.Errorf("trusted-root alias %q has an empty publication source", alias)
+		}
+		if err := publication.validate(); err != nil {
+			return RootState{}, fmt.Errorf("trusted-root alias %q: %w", alias, err)
+		}
+	}
 	if value.Accepted != nil {
 		accepted := *value.Accepted
 		var err error
@@ -668,6 +741,7 @@ func removeCandidate(values []CandidateRoot, root string) []CandidateRoot {
 }
 
 func cloneRootState(value RootState) RootState {
+	value.Publications = maps.Clone(value.Publications)
 	if value.Accepted != nil {
 		accepted := *value.Accepted
 		value.Accepted = &accepted

@@ -71,8 +71,8 @@ client limits each response to 4 MiB.
 | `Push` | POST `push` | `{}` | Publish pending work based on its original parent. |
 | `Pull` | POST `pull` | `{}` | Observe the selected branch and attempt an authorized checkout. |
 | `Checkout` | POST `checkout` | `{"commit_id":"…","root":"…","revision":7}` | Install only the expected branch Head, subject to local acceptance and working-tree checks. |
-| `Merge` | POST `merge` | `{"message":"Reconcile notes"}` | Reconcile a preserved local conflict and publish the result. |
-| `Resolve` | POST `resolve` | `{"resolution":"manual","message":"Resolve notes"}` | Apply an explicit local resolution. |
+| `Merge` | POST `merge` | `{"expected_conflict":"…","message":"Reconcile notes"}` | Reconcile a reviewed local conflict and publish the result. |
+| `Resolve` | POST `resolve` | `{"expected_conflict":"…","resolution":"manual","message":"Resolve notes"}` | Apply an explicit local resolution to the reviewed conflict. |
 | `CreateBranch` | POST `branch` | `{"name":"notes","from_commit":"…"}` | Create a named branch in this Bucket at an existing commit. The selected branch stays unchanged. |
 
 Pass `view.Head` from `ws.Fetch(ctx)` to `ws.Checkout(ctx, view.Head)` after
@@ -81,11 +81,22 @@ Head with the supplied value. It does not make a second network observation.
 The Bucket revision in `view.Refs.Revision` is a separate cursor. A new
 observation does not accept a root.
 
-For a conflict, call `ws.Status(ctx)` and inspect the returned `Conflicts`
-and `RemoteConflicts` before offering a local resolution.
+For a conflict, call `ws.Status(ctx)` and inspect the returned `Conflicts`,
+`Remote` and `RemoteConflicts`. Only offer a decision when the reviewed
+status has a nonempty `ConflictVersion` (`conflict_version`). Keep that value
+with the prompt. For example, call `ws.Merge(ctx, status.ConflictVersion, message)`
+or `ws.Resolve(ctx, status.ConflictVersion, localapi.Manual, message)`.
+The daemon compares the preserved candidate and the selected branch Head
+under the workspace lock, including a fresh observation. Unrelated branch
+updates do not invalidate the version. A missing version returns HTTP 400.
+On HTTP 409, refresh the status and ask for a new decision. Never substitute
+a newly fetched version into an old confirmation.
+
+The version identifies the conflict. It does not freeze the live files.
 `localapi.Manual` uses the edited merge
-tree. `localapi.KeepLocal` and `localapi.KeepRemote` explicitly select a side
-and can discard changes from the other side. No resolution is selected by
+tree. `localapi.KeepLocal` republishes the current working tree.
+`localapi.KeepRemote` replaces it with the accepted remote tree.
+Both can discard changes from the other side. No resolution is selected by
 default. See [Sync and watch](sync-watch.md) for the CLI workflow.
 
 Operations return HTTP 200 on success. Policy refusals return HTTP 403,

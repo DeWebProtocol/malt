@@ -253,7 +253,7 @@ func conflictCheckout(t *testing.T, d, peer *device, extraRemote bool) (*device,
 	t.Helper()
 	ctx := t.Context()
 	d.write(t, "value.txt", "mine")
-	if _, err := d.svc.ResolveConflict(ctx, backup.ConflictKeepRemote, ""); err == nil {
+	if _, err := d.svc.ResolveConflict(ctx, "absent", backup.ConflictKeepRemote, ""); !errors.Is(err, backup.ErrBackupConflict) {
 		t.Fatal("accepted a resolution without a conflict")
 	}
 	expectFile(t, d.plan.Bindings[0].Source, "value.txt", "mine")
@@ -283,7 +283,7 @@ func TestWorkspaceManualResolutionCanRestoreOriginalContent(t *testing.T) {
 	ctx := t.Context()
 	d, _, merged := conflictingDevices(t, false)
 	requireOK(t, os.WriteFile(filepath.Join(merged, "value.txt"), []byte("first"), 0600))
-	resolved, err := d.svc.ResolveConflict(ctx, backup.ConflictManual, "restore original")
+	resolved, err := d.svc.ResolveConflict(ctx, conflictVersion(t, d), backup.ConflictManual, "restore original")
 	requireOK(t, err)
 	if resolved.Skipped || resolved.Push.Result.Status != "fast_forward" {
 		t.Fatalf("resolution equal to the old base was skipped: %+v", resolved)
@@ -307,7 +307,7 @@ func TestWorkspaceResolutionRequiresCurrentConflict(t *testing.T) {
 	requireOK(t, err)
 	_, err = d.roots.AcceptObserved(d.alias(), cid.MustParse(next.LocalRoot), "unixfs", "", "test")
 	requireOK(t, err)
-	if _, err = d.svc.ResolveConflict(ctx, backup.ConflictManual, "stale"); !errors.Is(err, backup.ErrBackupConflict) {
+	if _, err = d.svc.ResolveConflict(ctx, conflictVersion(t, d), backup.ConflictManual, "stale"); !errors.Is(err, backup.ErrBackupConflict) {
 		t.Fatalf("stale resolution: %v", err)
 	}
 	expectFile(t, merged, "value.txt", "reconciled")
@@ -324,7 +324,7 @@ func TestWorkspaceManualResolutionLeavesIndependentChanges(t *testing.T) {
 	d, _, merged := conflictingDevices(t, true)
 	expectFile(t, merged, "extra.txt", "independent")
 	requireOK(t, os.WriteFile(filepath.Join(merged, "value.txt"), []byte("reconciled"), 0600))
-	r, err := d.svc.ResolveConflict(ctx, backup.ConflictManual, "resolve")
+	r, err := d.svc.ResolveConflict(ctx, conflictVersion(t, d), backup.ConflictManual, "resolve")
 	requireOK(t, err)
 	archived, err := d.svc.ArchiveTo(ctx, t.TempDir(), cid.MustParse(r.LocalRoot))
 	requireOK(t, err)
@@ -342,7 +342,7 @@ func TestWorkspaceResolutionResumesAfterFailedStaging(t *testing.T) {
 	index := filepath.Join(d.dir, "plan.lock.index")
 	requireOK(t, os.Rename(index, index+".held"))
 	requireOK(t, os.WriteFile(index, []byte("unavailable"), 0600))
-	if _, err := d.svc.ResolveConflict(ctx, backup.ConflictKeepLocal, "mine"); err == nil {
+	if _, err := d.svc.ResolveConflict(ctx, conflictVersion(t, d), backup.ConflictKeepLocal, "mine"); err == nil {
 		t.Fatal("staging unexpectedly succeeded")
 	}
 	requireOK(t, os.Remove(index))

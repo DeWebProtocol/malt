@@ -159,6 +159,34 @@ func (r *Roots) ObserveCandidate(alias string, candidateRoot, baseRoot cid.Cid, 
 	return err
 }
 
+// RecordPublication records a verified candidate and its pending request
+// together. The request has no effect on local root selection.
+func (r *Roots) RecordPublication(alias, source string, publication trust.Publication) error {
+	if r == nil || r.policy == nil {
+		return fmt.Errorf("trusted-root application is nil")
+	}
+	return r.policy.RecordPublication(alias, source, publication)
+}
+
+// HasPublication checks the original request even after a trust change.
+func (r *Roots) HasPublication(alias, source string, publication trust.Publication) (bool, error) {
+	state, err := r.GetState(alias)
+	if err != nil {
+		return false, err
+	}
+	current, ok := state.Publications[source]
+	return ok && current == publication, nil
+}
+
+// ReleasePublication forgets a completed request, leaving its independently
+// recorded candidate available for explicit acceptance.
+func (r *Roots) ReleasePublication(alias, source string, publication trust.Publication) error {
+	if r == nil || r.policy == nil {
+		return fmt.Errorf("trusted-root application is nil")
+	}
+	return r.policy.ReleasePublication(alias, source, publication)
+}
+
 // HasCandidate confirms exact durable candidate provenance without creating or
 // rebasing candidate state. An undefined base denotes a bootstrap candidate.
 func (r *Roots) HasCandidate(alias string, candidateRoot, baseRoot cid.Cid) (bool, error) {

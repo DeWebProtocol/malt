@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/dewebprotocol/malt-client/policy"
-	cid "github.com/ipfs/go-cid"
 )
 
 // ResolvePolicy is shared by the scheduler, foreground runs and local API.
@@ -87,7 +86,7 @@ func (p Plan) Scheduled() bool {
 
 // Merge is an explicit request to reconcile a preserved candidate. It must
 // never stage unrelated edits if the conflict was resolved in another process.
-func (s *PlanService) Merge(ctx context.Context, message string) (*Result, error) {
+func (s *PlanService) Merge(ctx context.Context, expected, message string) (*Result, error) {
 	if err := s.allowPublish(); err != nil {
 		return nil, err
 	}
@@ -99,18 +98,11 @@ func (s *PlanService) Merge(ctx context.Context, message string) (*Result, error
 		return nil, err
 	}
 	defer unlock()
-	local, err := s.sync.Status()
+	refs, root, err := s.selectedConflict(ctx, expected)
 	if err != nil {
 		return nil, err
 	}
-	if len(local.Stashes) != 1 || firstBranchedStash(local) == nil {
-		return nil, fmt.Errorf("merge requires exactly one preserved local conflict")
-	}
-	root, err := s.acceptedObservedRoot(ctx, cid.Undef)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.mergeBranchedCandidate(ctx, root); err != nil {
+	if err := s.mergeBranchedCandidate(ctx, refs, root); err != nil {
 		return nil, err
 	}
 	return s.syncLocked(ctx, message, syncBackup)

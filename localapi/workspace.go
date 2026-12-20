@@ -47,6 +47,7 @@ type WorkspaceStatus struct {
 	Pending         bool                 `json:"pending"`
 	CheckoutPending bool                 `json:"checkout_pending,omitempty"`
 	Conflicts       []string             `json:"conflict_branches,omitempty"`
+	ConflictVersion string               `json:"conflict_version,omitempty"`
 	Changes         []workspace.Change   `json:"changes"`
 }
 
@@ -191,8 +192,12 @@ func (w *Workspace) Checkout(ctx context.Context, expected bucketsync.Head) (*Wo
 	return w.update(ctx, "checkout", expected)
 }
 
-func (w *Workspace) Merge(ctx context.Context, message string) (*WorkspaceResult, error) {
-	return w.update(ctx, "merge", map[string]string{"message": message})
+// Merge requires the ConflictVersion reviewed by the caller in Status.
+func (w *Workspace) Merge(ctx context.Context, expected, message string) (*WorkspaceResult, error) {
+	if expected == "" {
+		return nil, fmt.Errorf("merge requires the expected conflict version")
+	}
+	return w.update(ctx, "merge", map[string]string{"expected_conflict": expected, "message": message})
 }
 
 type Resolution string
@@ -203,11 +208,15 @@ const (
 	KeepRemote Resolution = "keep-remote"
 )
 
-func (w *Workspace) Resolve(ctx context.Context, choice Resolution, message string) (*WorkspaceResult, error) {
+// Resolve applies the choice only to the reviewed ConflictVersion.
+func (w *Workspace) Resolve(ctx context.Context, expected string, choice Resolution, message string) (*WorkspaceResult, error) {
+	if expected == "" {
+		return nil, fmt.Errorf("resolve requires the expected conflict version")
+	}
 	if choice != Manual && choice != KeepLocal && choice != KeepRemote {
 		return nil, fmt.Errorf("invalid conflict resolution")
 	}
-	return w.update(ctx, "resolve", map[string]string{"resolution": string(choice), "message": message})
+	return w.update(ctx, "resolve", map[string]string{"expected_conflict": expected, "resolution": string(choice), "message": message})
 }
 
 func (w *Workspace) CreateBranch(ctx context.Context, name, commit string) (nodeapi.ObservedHead, error) {

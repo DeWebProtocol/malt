@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -82,6 +83,19 @@ func (r *BatchRunner) run(ctx context.Context, operation string, request PlanReq
 	if err != nil {
 		return nil, err
 	}
+	// Reject an incomplete confirmation before touching any workspace.
+	// Falling back to ordinary sync could publish unrelated edits.
+	if request.ExpectedConflicts != nil {
+		if operation != "sync" || request.MergeConflicts || !request.ScheduledRevision.IsZero() ||
+			len(request.Plans) == 0 || len(request.ExpectedConflicts) != len(plans) {
+			return nil, fmt.Errorf("conflict confirmations require an explicit matching list of sync plans")
+		}
+		for _, plan := range plans {
+			if strings.TrimSpace(request.ExpectedConflicts[plan.ID]) == "" {
+				return nil, fmt.Errorf("missing conflict confirmation for plan %s", plan.ID)
+			}
+		}
+	}
 	result := &BatchResult{Operation: operation, Runs: make([]PlanRun, 0, len(plans))}
 	var causes []error
 	for _, plan := range plans {
@@ -111,7 +125,8 @@ func (r *BatchRunner) run(ctx context.Context, operation string, request PlanReq
 			run, err = runPolicy(ctx, service, plan, request)
 		} else if operation == "sync" {
 			run, err = service.SyncWithOptions(ctx, request.Message, SyncOptions{
-				MergeConflicts: request.MergeConflicts,
+				MergeConflicts:   request.MergeConflicts,
+				ExpectedConflict: request.ExpectedConflicts[plan.ID],
 			})
 		} else {
 			run, err = service.Backup(ctx, request.Message)
@@ -180,7 +195,8 @@ func newPlanFailure(plan Plan, err error) PlanFailure {
 		if conflictErr.Push.Result.Branch != nil {
 			failure.ConflictBranch = conflictErr.Push.Result.Branch.Name
 		}
-		failure.MergeAvailable = true
+		failure.ConflictVersion = conflictErr.ConflictVersion
+		failure.MergeAvailable = failure.ConflictVersion != ""
 	}
 	var mergeErr *ManualMergeError
 	if errors.As(err, &mergeErr) {

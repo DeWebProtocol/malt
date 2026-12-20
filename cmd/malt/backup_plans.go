@@ -297,31 +297,30 @@ func runConfiguredPlanOperation(cmd *cobra.Command, operation string, selectors 
 		Plans: append([]string(nil), selectors...), Message: backupMessage,
 		MergeConflicts: operation == "sync" && syncMergeConflicts,
 	}
+	var batch *clientbackup.BatchResult
+	defer func() {
+		if batch != nil {
+			printJSON(batch)
+		}
+	}()
 	for attempt := 0; attempt < 4; attempt++ {
 		result, err := invokeConfiguredPlanOperation(cmd, operation, request)
-		if err == nil {
-			if result != nil {
-				printJSON(result)
-			}
-			return nil
-		}
-		if operation != "sync" {
-			if result != nil {
-				printJSON(result)
-			}
+		if result == nil {
 			return err
 		}
-		retry, promptErr := prepareSyncRetry(cmd, &request, result)
+		if batch == nil {
+			batch = result
+		} else {
+			err = batch.ApplyRetry(result)
+		}
+		if err == nil || operation != "sync" {
+			return err
+		}
+		retry, promptErr := prepareSyncRetry(cmd, &request, batch)
 		if promptErr != nil {
-			if result != nil {
-				printJSON(result)
-			}
 			return promptErr
 		}
 		if !retry {
-			if result != nil {
-				printJSON(result)
-			}
 			return err
 		}
 	}
@@ -419,12 +418,16 @@ func prepareSyncRetryWithConfirm(
 		return false, err
 	}
 	var roots *application.Roots
-	trusted := false
+	var trustPlans []string
 	observed := make(map[string]string)
 	for _, failure := range result.Failures {
 		if failure.TrustAlias == "" || failure.ObservedRoot == "" {
 			continue
 		}
+		if failure.PlanID == "" {
+			return false, fmt.Errorf("missing plan ID for root confirmation")
+		}
+		trustPlans = append(trustPlans, failure.PlanID)
 		if previous, exists := observed[failure.TrustAlias]; exists {
 			if previous != failure.ObservedRoot {
 				return false, fmt.Errorf(
@@ -472,32 +475,37 @@ func prepareSyncRetryWithConfirm(
 				return false, err
 			}
 		}
-		trusted = true
 	}
-	if trusted {
+	if len(trustPlans) != 0 {
+		request.Plans = trustPlans
+		request.ExpectedConflicts = nil
 		return true, nil
 	}
-	if request.MergeConflicts {
+	if request.MergeConflicts || request.ExpectedConflicts != nil {
 		return false, nil
 	}
-	var mergePlans []string
+	var mergePlans, descriptions []string
+	versions := make(map[string]string)
 	for _, failure := range result.Failures {
-		if !failure.MergeAvailable {
+		if !failure.MergeAvailable || failure.ConflictVersion == "" || failure.PlanID == "" {
 			continue
 		}
-		mergePlans = append(mergePlans, fmt.Sprintf("%s (%s)", failure.PlanName, failure.ConflictBranch))
+		mergePlans = append(mergePlans, failure.PlanID)
+		versions[failure.PlanID] = failure.ConflictVersion
+		descriptions = append(descriptions, fmt.Sprintf("%s (%s)", failure.PlanName, failure.ConflictBranch))
 	}
 	if len(mergePlans) == 0 {
 		return false, nil
 	}
 	accepted, err := confirm(fmt.Sprintf(
 		"%d Plan conflict(s) could not be merged by the Gateway and were preserved at %s. Attempt local three-way merge for all of them?",
-		len(mergePlans), strings.Join(mergePlans, ", "),
+		len(mergePlans), strings.Join(descriptions, ", "),
 	))
 	if err != nil || !accepted {
 		return false, err
 	}
-	request.MergeConflicts = true
+	request.Plans = mergePlans
+	request.ExpectedConflicts = versions
 	return true, nil
 }
 

@@ -145,6 +145,7 @@ func (s *PlanService) recoverResolution(pending *PendingBackup) (bool, error) {
 }
 
 func (s *PlanService) completeResolution(stashID string, head bucketsync.Head) error {
+	var completed PendingBackup
 	err := s.history.mutate(func(h *historyFile) error {
 		p := h.Pending
 		if p == nil || p.PlanID != s.plan.ID || p.BucketID != s.plan.BucketID || p.StashID != stashID || p.Resolution == nil ||
@@ -163,6 +164,7 @@ func (s *PlanService) completeResolution(stashID string, head bucketsync.Head) e
 			state.AttemptActive = false
 		}
 		h.Plans[s.plan.ID] = state
+		completed = *p
 		h.Pending = nil
 		h.Conflict = nil
 		return nil
@@ -170,5 +172,5 @@ func (s *PlanService) completeResolution(stashID string, head bucketsync.Head) e
 	if err != nil {
 		return err
 	}
-	return s.cleanPublication()
+	return s.finishPublication(completed)
 }

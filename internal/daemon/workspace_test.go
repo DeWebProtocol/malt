@@ -31,7 +31,7 @@ func (s *workspaceRecorder) Close() error           { s.closes++; return nil }
 func (s *workspaceRecorder) Policy() policy.Profile { return s.profile }
 func (s *workspaceRecorder) WorkspaceStatus(context.Context) (backup.WorkspaceStatus, error) {
 	s.calls = append(s.calls, "status")
-	return backup.WorkspaceStatus{BucketID: "books", Branch: "main", Base: s.head, Policy: s.profile,
+	return backup.WorkspaceStatus{BucketID: "books", Branch: "main", Base: s.head, Policy: s.profile, ConflictVersion: "reviewed",
 		Changes:         []workspace.Change{{Binding: "docs", Path: "notes.txt", Status: "modified"}},
 		RemoteConflicts: []string{"conflicts/bob/B"}}, nil
 }
@@ -69,10 +69,16 @@ func (s *workspaceRecorder) Checkout(_ context.Context, head bucketsync.Head) (*
 	}
 	return s.record("checkout")
 }
-func (s *workspaceRecorder) Merge(_ context.Context, msg string) (*backup.Result, error) {
+func (s *workspaceRecorder) Merge(_ context.Context, expected, msg string) (*backup.Result, error) {
+	if expected != "reviewed" {
+		return nil, backup.ErrBackupConflict
+	}
 	return s.record("merge " + msg)
 }
-func (s *workspaceRecorder) ResolveConflict(_ context.Context, choice backup.ConflictResolution, msg string) (*backup.Result, error) {
+func (s *workspaceRecorder) ResolveConflict(_ context.Context, expected string, choice backup.ConflictResolution, msg string) (*backup.Result, error) {
+	if expected != "reviewed" {
+		return nil, backup.ErrBackupConflict
+	}
 	return s.record("resolve " + string(choice) + " " + msg)
 }
 func (s *workspaceRecorder) CreateBranch(_ context.Context, name, id string) (nodeapi.ObservedHead, error) {
@@ -168,10 +174,16 @@ func TestWorkspacePrivateAPI(t *testing.T) {
 	if _, err = ws.Checkout(ctx, head.Head); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = ws.Merge(ctx, "merge"); err != nil {
+	if _, err = ws.Merge(ctx, "stale", "merge"); !errors.As(err, &failure) || failure.StatusCode != http.StatusConflict {
+		t.Fatalf("stale merge: %v", err)
+	}
+	if _, err = ws.Resolve(ctx, "stale", localapi.KeepRemote, "resolve"); !errors.As(err, &failure) || failure.StatusCode != http.StatusConflict {
+		t.Fatalf("stale resolution: %v", err)
+	}
+	if _, err = ws.Merge(ctx, st.ConflictVersion, "merge"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = ws.Resolve(ctx, localapi.Manual, "ok"); err != nil {
+	if _, err = ws.Resolve(ctx, st.ConflictVersion, localapi.Manual, "ok"); err != nil {
 		t.Fatal(err)
 	}
 	ref, err := ws.CreateBranch(ctx, "photos", "one")
@@ -225,12 +237,19 @@ func TestWorkspaceWatchIncludesChangesOutsideTheSelectedBranch(t *testing.T) {
 
 func TestWorkspaceRequestsCannotSelectLocalPathsOrImplicitResolution(t *testing.T) {
 	s, h, ws := workspaceFixture(t)
-	if _, err := ws.Resolve(t.Context(), "", ""); err == nil {
+	if _, err := ws.Resolve(t.Context(), "reviewed", "", ""); err == nil {
 		t.Fatal("accepted empty choice")
+	}
+	if _, err := ws.Merge(t.Context(), "", ""); err == nil {
+		t.Fatal("accepted merge without a version")
+	}
+	if _, err := ws.Resolve(t.Context(), "", localapi.KeepRemote, ""); err == nil {
+		t.Fatal("accepted resolution without a version")
 	}
 	for _, test := range []struct{ op, body string }{
 		{"push", `{"bucket_id":"other"}`}, {"pull", `{"destination":"tmp"}`}, {"push", "null"},
-		{"resolve", `{}`}, {"resolve", `{"resolution":"keep-local","resolution":"keep-remote"}`},
+		{"merge", `{"message":"missing version"}`}, {"resolve", `{"resolution":"keep-remote"}`},
+		{"resolve", `{"expected_conflict":"reviewed"}`}, {"resolve", `{"expected_conflict":"reviewed","resolution":"keep-local","resolution":"keep-remote"}`},
 		{"checkout", `{"commit_id":"one","root":"bafkqaaa"}`}, {"branch", `{"name":"photos"}`},
 		{"branch", `{"name":"main","from_commit":"one"}`}, {"commit", `{"message":"ok"} {}`},
 	} {

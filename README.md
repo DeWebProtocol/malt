@@ -343,8 +343,9 @@ Overlapping changes leave private `base`, `local`, `remote` and editable
 
 ```bash
 ./bin/malt conflict list
+# Review the conflict and copy its conflict_version into VERSION.
 # Edit the reported merged trees before choosing manual resolution.
-./bin/malt conflict resolve documents --manual
+./bin/malt conflict resolve documents --manual --expect "$VERSION"
 # Alternatively select --keep-local or --keep-remote.
 ./bin/malt restore documents ./restored-documents
 ./bin/malt restore --bucket documents --branch main ./new-device

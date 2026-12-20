@@ -108,7 +108,7 @@ func TestPullAndManualConflictRespectPolicy(t *testing.T) {
 		t.Fatal("checkout allowed under backup policy")
 	}
 	for _, mode := range []ConflictResolution{ConflictManual, ConflictKeepRemote} {
-		if _, err := s.ResolveConflict(t.Context(), mode, ""); err == nil {
+		if _, err := s.ResolveConflict(t.Context(), "blocked", mode, ""); !errors.Is(err, policy.ErrForbidden) {
 			t.Fatalf("%s allowed under backup policy", mode)
 		}
 	}
@@ -117,7 +117,7 @@ func TestPullAndManualConflictRespectPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []ConflictResolution{ConflictManual, ConflictKeepLocal} {
-		if _, err := s.ResolveConflict(t.Context(), mode, ""); err == nil {
+		if _, err := s.ResolveConflict(t.Context(), "blocked", mode, ""); !errors.Is(err, policy.ErrForbidden) {
 			t.Fatalf("%s allowed under mirror policy", mode)
 		}
 	}
@@ -279,11 +279,15 @@ func TestMergeCannotDropRemoteBindings(t *testing.T) {
 	view.manifest.Bindings = append(view.manifest.Bindings, encryptedfs.BindingManifest{
 		ID: "bind-b", Name: "another", PathName: "another",
 	})
-	if _, err := s.Merge(t.Context(), ""); !errors.Is(err, ErrBackupConflict) {
+	version := s.conflictVersion(remote.workspace)
+	if version == "" {
+		t.Fatal("missing conflict version")
+	}
+	if _, err := s.Merge(t.Context(), version, ""); !errors.Is(err, ErrBackupConflict) {
 		t.Fatalf("incomplete workspace merged: %v", err)
 	}
 	for _, resolution := range []ConflictResolution{ConflictKeepLocal, ConflictManual} {
-		if _, err := s.ResolveConflict(t.Context(), resolution, ""); !errors.Is(err, ErrBackupConflict) {
+		if _, err := s.ResolveConflict(t.Context(), version, resolution, ""); !errors.Is(err, ErrBackupConflict) {
 			t.Fatalf("resolution %s skipped manifest check: %v", resolution, err)
 		}
 	}
