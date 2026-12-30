@@ -195,21 +195,18 @@ For node changes, target `./storage/... ./node/... ./gateway`. Windows
 coverage includes `./storage/kv/badger ./storage/arctable/versioned ./node/... ./gateway`.
 Run managed integration tests in the service's own checkout.
 
-This repository may be a standalone checkout or a pinned submodule of
-`malt-integration`. Follow the parent `AGENTS.md` when present and the
-integration guide when working inside that checkout. Its ancestor `go.work`
-can substitute local modules, so check `go env GOWORK` and actual module
-directories before validation.
-The integration repository is the parent checkout, with its workspace at
-`../go.work` and its orchestration scripts at `../scripts/`.
+Check the selected branch and `git status --short --branch` in this checkout.
+For standalone Go checks use `GOWORK=off`. For local development check
+`go env GOWORK` and `go list -m -f '{{.Path}} {{.Dir}}'`. An ancestor
+workspace can select a different checkout of the same module.
 
-Use the integration root's `scripts/verify-go.sh` for pinned Go combinations.
-For development branches/worktrees, run the selected evaluator's boundary
-checker with absolute `MALT_CORE_REPO`, `MALT_RUNTIME_REPO`, and `GATEWAY_REPO`
-paths and `MALT_INTEGRATION_REQUIRED=1`; record HEADs and dirty states.
-Standalone runtime checks and Gateway-owned product E2E remain separate
-validation boundaries.
+Only for explicit cross-repository checks, run the selected evaluator's
+`scripts/verify-current-boundaries.sh` with `MALT_INTEGRATION_REQUIRED=1`
+and absolute `MALT_CORE_REPO`, `MALT_RUNTIME_REPO` and `GATEWAY_REPO` paths
+for Go Core, the runtime and the Go Gateway respectively. Record the branch,
+HEAD and dirty state of each checkout. Report these checks separately from
+standalone tests and product E2E.
 
-Use a topic branch and PR for runtime changes. Create a branch before editing
-a detached submodule, push child commits to this repository, and update
-integration Git links only in a separate reviewed integration change.
+Use a topic branch and PR for runtime changes. Push verified changes to
+`DeWebProtocol/malt`. The Go module name remains `github.com/dewebprotocol/malt-client`
+under the namespace policy above. Consumers update their own dependencies.
