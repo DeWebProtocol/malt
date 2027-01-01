@@ -12,7 +12,12 @@ import (
 
 func TestInlineCapability(t *testing.T) {
 	var b Bucket
-	for _, data := range []string{`{"inline_raw":true,"encryption":"e2ee"}`, `{"Inline_Raw":true}`, `{"inline_raw":null}`, `{"inline_raw":false,"inline_raw":true}`} {
+	for _, data := range []string{
+		`{"inline_raw":true,"encryption":"e2ee"}`, `{"Inline_Raw":true}`,
+		`{"inline_raw":null}`, `{"inline_raw":false,"inline_raw":true}`,
+		`{"role":"reader","Role":"writer"}`, `{"state":"read_only","State":"active"}`,
+		`{"tenant_id":"owner","Tenant_ID":"guest"}`,
+	} {
 		if json.Unmarshal([]byte(data), &b) == nil {
 			t.Fatal("ambiguous capability accepted", data)
 		}

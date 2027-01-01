@@ -95,7 +95,7 @@ func (b *Bucket) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	for key := range fields {
-		for _, expected := range []string{"id", "layout", "encryption", "inline_raw"} {
+		for _, expected := range []string{"id", "tenant_id", "role", "state", "layout", "encryption", "inline_raw"} {
 			if key != expected && strings.EqualFold(key, expected) {
 				return fmt.Errorf("noncanonical Bucket field %q", key)
 			}
