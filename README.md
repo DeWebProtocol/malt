@@ -240,6 +240,30 @@ the Bucket metadata and remains fixed for the stored dataset/branch state.
 The whole-file staging limit defaults to 256 MiB and is configurable with
 `filesystem.max_staged_file_bytes`.
 
+### Read a verified Studio installation
+
+```sh
+malt app export --bucket "$BUCKET_ID" --root "$ROOT" < "$GRANT_FILE" | trusted-local-adapter
+```
+
+Use a trusted local adapter and a private file readable only by the account
+running this command. The input is a JSON object with exactly `gateway`
+(the service base URL including any `/api` prefix), `bucket_id` and `token`
+(a single-Bucket `maltro.` read credential). Keep it out of arguments,
+history, source control and shared logs. Revoke it when finished.
+
+Supply the exact Root from a trusted source. The command checks the delegation
+before and after reading, verifies the directory manifests and file contents,
+and emits one JSON document with `bucket_id`, `root`, `lock`, `records` and
+`complete`. The records contain **all** data declared by that installation.
+Use a dedicated, unencrypted Bucket. A projection filter cannot narrow the
+grant. Discard output on a nonzero exit from either process.
+
+Completeness refers to the selected Root's manifest. The export never
+follows a head, accepts a Root locally or executes app code. The adapter
+must independently check the release and data version against a trusted,
+current catalog. Embedded apps and encrypted Buckets are unsupported.
+
 ## Local workspaces, backups and restore
 
 A plan maps a local working tree to a single Bucket branch. A new Bucket
