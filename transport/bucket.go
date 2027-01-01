@@ -67,6 +67,7 @@ func (f BucketFormat) validate() error {
 }
 
 type Bucket struct {
+	InlineRaw  bool             `json:"inline_raw,omitempty"`
 	ID         string           `json:"id"`
 	TenantID   string           `json:"tenant_id"`
 	Name       string           `json:"name"`
@@ -94,7 +95,7 @@ func (b *Bucket) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	for key := range fields {
-		for _, expected := range []string{"id", "layout", "encryption"} {
+		for _, expected := range []string{"id", "layout", "encryption", "inline_raw"} {
 			if key != expected && strings.EqualFold(key, expected) {
 				return fmt.Errorf("noncanonical Bucket field %q", key)
 			}
@@ -104,6 +105,12 @@ func (b *Bucket) UnmarshalJSON(data []byte) error {
 	var decoded wire
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
+	}
+	if decoded.InlineRaw && decoded.Encryption != "" {
+		return fmt.Errorf("encrypted Buckets cannot advertise inline raw files")
+	}
+	if raw, ok := fields["inline_raw"]; ok && string(raw) != "true" && string(raw) != "false" {
+		return fmt.Errorf("invalid inline_raw capability")
 	}
 	*b = Bucket(decoded)
 	return nil

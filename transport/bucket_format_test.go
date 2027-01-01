@@ -10,6 +10,18 @@ import (
 	"github.com/dewebprotocol/malt-client/nodeapi"
 )
 
+func TestInlineCapability(t *testing.T) {
+	var b Bucket
+	for _, data := range []string{`{"inline_raw":true,"encryption":"e2ee"}`, `{"Inline_Raw":true}`, `{"inline_raw":null}`, `{"inline_raw":false,"inline_raw":true}`} {
+		if json.Unmarshal([]byte(data), &b) == nil {
+			t.Fatal("ambiguous capability accepted", data)
+		}
+	}
+	if err := json.Unmarshal([]byte(`{"inline_raw":true}`), &b); err != nil || !b.InlineRaw {
+		t.Fatal(err)
+	}
+}
+
 func TestPinnedBucketRejectsFormatDriftBeforeUpload(t *testing.T) {
 	for _, tc := range []struct {
 		name, metadata string

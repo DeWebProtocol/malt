@@ -187,6 +187,28 @@ func TestBuildAddStagingTreeRejectsWhitespacePrefixedReservedNameBeforeWrite(t *
 	}
 }
 
+func TestStageInlineFiles(t *testing.T) {
+	for _, optIn := range []bool{true, false} {
+		for _, n := range []int{0, 64, 65} {
+			local := filepath.Join(t.TempDir(), "small.json")
+			writeTestFile(t, local, string(make([]byte, n)))
+			blocks := &countingAddCAS{inner: casmemory.New()}
+			result, err := buildAddStagingTree(t.Context(), blocks, nil, []string{local}, Options{Layout: LayoutFlatV1, InlineRaw: optIn})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := optIn && n <= 64
+			actual := result.Root.Children["small.json"].Key.Prefix().MhType == mh.IDENTITY
+			if actual != want || (blocks.puts == 0) != want {
+				t.Fatalf("inline=%v size=%d got=%v puts=%d", optIn, n, actual, blocks.puts)
+			}
+		}
+	}
+	if _, err := NormalizeOptions(Options{Target: TargetMerkleDAG, InlineRaw: true}); err == nil {
+		t.Fatal("inline Merkle DAG add")
+	}
+}
+
 func TestStageSingleFileRejectsReservedTargetBeforeUpload(t *testing.T) {
 	local := filepath.Join(t.TempDir(), "payload.txt")
 	writeTestFile(t, local, "payload")

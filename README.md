@@ -240,6 +240,17 @@ the Bucket metadata and remains fixed for the stored dataset/branch state.
 The whole-file staging limit defaults to 256 MiB and is configurable with
 `filesystem.max_staged_file_bytes`.
 
+### Embed small plain files
+
+Use `malt add --inline-raw PATH` only in a managed unencrypted Bucket that
+advertises `inline_raw: true` and whose readers may see the entire relation.
+Each file of 0 to 64 bytes becomes a self-contained raw identity Map target.
+Its bytes can be visible in identifiers, neighboring proofs and diagnostics.
+Larger files use the ordinary storage policy. Existing bindings and backup
+writers keep their own representation. Omit the flag to keep writing
+ordinary references. No automatic history rewrite or garbage collection
+takes place.
+
 ### Read a verified Studio installation
 
 ```sh

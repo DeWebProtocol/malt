@@ -28,6 +28,7 @@ const (
 )
 
 type addBuildOptions struct {
+	InlineRaw  bool
 	Prefix     string
 	Wrap       bool
 	WrapName   string
@@ -56,6 +57,9 @@ func normalizeAddBuildOptions(opts addBuildOptions) (addBuildOptions, error) {
 	}
 	if opts.Model != addModelUnixFS {
 		return opts, fmt.Errorf("unsupported add model %q", opts.Model)
+	}
+	if opts.InlineRaw && opts.Target != addTargetMALT {
+		return opts, fmt.Errorf("inline files require a MALT target")
 	}
 	switch opts.Target {
 	case addTargetMALT:

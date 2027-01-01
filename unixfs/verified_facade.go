@@ -140,6 +140,9 @@ type ReaderOptions struct {
 }
 
 type WriterOptions struct {
+	// InlineRaw opts in only for unencrypted Maps whose readers can see the
+	// whole relation and whose service supports bounded raw identity files.
+	InlineRaw bool
 	Remote    Remote
 	Blocks    BlockStore
 	Verifier  *engine.Engine
@@ -172,6 +175,7 @@ type stagedManifestProjection struct {
 }
 
 type verifiedWriter struct {
+	inlineRaw bool
 	*verifiedReader
 	store        BlockStore
 	roots        StagedRootWriter
@@ -290,7 +294,7 @@ func NewWriter(opts WriterOptions) (Writer, error) {
 		return nil, fmt.Errorf("unixfs chunk size must be positive")
 	}
 	return &verifiedWriter{
-		verifiedReader: reader.(*verifiedReader), store: opts.Blocks,
+		verifiedReader: reader.(*verifiedReader), store: opts.Blocks, inlineRaw: opts.InlineRaw,
 		roots: opts.Roots, lists: lists, layout: layout, chunkSize: chunkSize, tempDir: opts.TempDir,
 	}, nil
 }
@@ -441,7 +445,7 @@ func (r *verifiedReader) Stat(ctx context.Context, trustedRoot cid.Cid, rawPath 
 		stat.AuthenticationMetadata = proof
 		stat.chunkMetadataBody = body
 	case "raw":
-		body, err := r.getBoundBlock(ctx, stat.Payload)
+		body, err := r.fileBody(ctx, stat)
 		if err != nil {
 			return nil, fmt.Errorf("fetch raw file payload: %w", err)
 		}
@@ -602,7 +606,7 @@ func (r *verifiedReader) readStatFile(ctx context.Context, stat *Stat, offset ui
 	body := stat.rawBody
 	if !stat.rawBodyLoaded {
 		var err error
-		body, err = r.getBoundBlock(ctx, stat.Payload)
+		body, err = r.fileBody(ctx, stat)
 		if err != nil {
 			return nil, fmt.Errorf("fetch raw file payload: %w", err)
 		}
@@ -637,6 +641,16 @@ func (r *verifiedReader) ReadPositionalPayloadRange(ctx context.Context, trusted
 		return nil, fmt.Errorf("%w: target %s is not a positional Root", ErrNotFile, trustedPositionalRoot)
 	}
 	return r.readTypedRange(ctx, trustedPositionalRoot, offset, &length, nil, nil)
+}
+
+func (r *verifiedReader) fileBody(ctx context.Context, stat *Stat) ([]byte, error) {
+	if value, inline, err := unixfsmodel.InlineFile(stat.Payload); err != nil || inline {
+		if stat.PayloadBinding != nil {
+			return nil, errors.New("inline file must be a direct Map terminal")
+		}
+		return value, err
+	}
+	return r.getBoundBlock(ctx, stat.Payload)
 }
 
 func (r *verifiedReader) getBoundBlock(ctx context.Context, key cid.Cid) ([]byte, error) {
@@ -782,7 +796,16 @@ func (w *verifiedWriter) AddFileSized(ctx context.Context, trustedRoot cid.Cid, 
 		return nil, err
 	}
 	limited := &io.LimitedReader{R: src, N: size + 1}
-	payload, _, err := MaterializeStagedFilePayload(ctx, w.store, w.lists, limited, size, w.chunkSize)
+	var payload cid.Cid
+	if w.inlineRaw && size <= unixfsmodel.InlineRawLimit {
+		data, readErr := io.ReadAll(limited)
+		if readErr != nil {
+			return nil, readErr
+		}
+		payload, err = unixfsmodel.InlineRaw(data)
+	} else {
+		payload, _, err = MaterializeStagedFilePayload(ctx, w.store, w.lists, limited, size, w.chunkSize)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("materialize UnixFS file payload: %w", err)
 	}

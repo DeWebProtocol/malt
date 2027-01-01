@@ -9,10 +9,11 @@ import (
 )
 
 type addCASBatcher struct {
-	inner    addCASClient
-	blocks   []cas.Block
-	seen     map[string]cid.Cid
-	uploaded int
+	inlineFiles bool
+	inner       addCASClient
+	blocks      []cas.Block
+	seen        map[string]cid.Cid
+	uploaded    int
 }
 
 func newAddCASBatcher(inner addCASClient) *addCASBatcher {

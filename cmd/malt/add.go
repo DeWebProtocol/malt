@@ -20,6 +20,7 @@ var (
 	addWrapNameFlag     string
 	addTargetFlag       string
 	addModelFlag        string
+	addInlineRawFlag    bool
 	addLayoutFlag       string
 	addFileLayoutFlag   string
 	addDirLayoutFlag    string
@@ -38,6 +39,7 @@ func init() {
 	addCmd.Flags().StringVar(&addWrapNameFlag, "wrap-name", "", "Wrapper directory name (required for multi-input --wrap)")
 	addCmd.Flags().StringVar(&addTargetFlag, "target", clientadd.TargetMALT, "Target substrate: malt or merkle-dag")
 	addCmd.Flags().StringVar(&addModelFlag, "model", clientadd.ModelUnixFS, "Source data model/schema")
+	addCmd.Flags().BoolVar(&addInlineRawFlag, "inline-raw", false, "Embed files up to 64 bytes in eligible Map proofs (requires a compatible unencrypted Bucket)")
 	addCmd.Flags().StringVar(&addLayoutFlag, "layout", "", "MALT UnixFS materialization layout: flat-v1 or rooted-v1 (defaults to the selected Bucket layout, or flat-v1 without a Bucket)")
 	addCmd.Flags().StringVar(&addFileLayoutFlag, "file-layout", "", "Merkle DAG UnixFS file layout: balanced or trickle")
 	addCmd.Flags().StringVar(&addDirLayoutFlag, "dir-layout", "", "Merkle DAG UnixFS directory layout: basic, hamt, or adaptive")
@@ -78,6 +80,7 @@ type addSummary struct {
 func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 	ctx := cmd.Context()
 	opts, err := clientadd.NormalizeOptions(clientadd.Options{
+		InlineRaw:  addInlineRawFlag,
 		Prefix:     addPrefixFlag,
 		Wrap:       addWrapFlag,
 		WrapName:   addWrapNameFlag,
@@ -142,6 +145,18 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 		bucketSyncer, bucketBase, bucketLayout, err = prepareBucketCandidate(ctx, remote, baseRoot)
 		if err != nil {
 			return err
+		}
+		if opts.InlineRaw {
+			if bucketSyncer == nil {
+				return fmt.Errorf("--inline-raw requires a managed Bucket")
+			}
+			info, err := remote.GetBucket(ctx)
+			if err != nil {
+				return err
+			}
+			if !info.InlineRaw || info.Encryption != "" || string(info.Layout) != string(bucketLayout) {
+				return fmt.Errorf("selected Bucket does not support inline files")
+			}
 		}
 		if bucketSyncer != nil {
 			opts, err = bindAddLayoutToBucket(opts, strings.TrimSpace(addLayoutFlag) != "", bucketLayout)
