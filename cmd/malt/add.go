@@ -154,6 +154,9 @@ func runAdd(cmd *cobra.Command, args []string) (resultErr error) {
 			if err != nil {
 				return err
 			}
+			if info.State != "active" || (info.Role != "owner" && info.Role != "writer" && info.Role != "admin") {
+				return fmt.Errorf("--inline-raw requires write access to an active Bucket")
+			}
 			if !info.InlineRaw || info.Encryption != "" || string(info.Layout) != string(bucketLayout) {
 				return fmt.Errorf("selected Bucket does not support inline files")
 			}
