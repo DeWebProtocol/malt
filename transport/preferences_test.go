@@ -28,3 +28,26 @@ func TestBucketPreferences(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveBucketName(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/names/team/demo" {
+			t.Error(r.URL)
+		}
+		fmt.Fprint(w, `{"bucket_id":"sample","history":"full","name":"team/demo","revision":1}`)
+	}))
+	defer server.Close()
+	c, err := New(Options{BaseURL: server.URL + "/api", BucketID: "original", TenantBearerToken: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []struct {
+		name, expected string
+		ok             bool
+	}{{"team/demo", "sample", true}, {"team/demo", "", true}, {"team/demo", "other", false}, {"team/..", "", false}, {"team/a%2fb", "", false}, {"team/Demo", "", false}} {
+		_, err := c.ResolveBucketName(t.Context(), input.name, input.expected)
+		if (err == nil) != input.ok || c.SelectedBucket() != "original" {
+			t.Fatal(input, err)
+		}
+	}
+}

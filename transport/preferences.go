@@ -51,3 +51,19 @@ func (c *Client) BucketPreferences(ctx context.Context) (*BucketPreferences, err
 	}
 	return c.preferences(ctx, c.bucketRoute("/preferences"), c.bucketID)
 }
+
+// ResolveBucketName does not select the result or promote a Root. A caller
+// with a pinned Bucket must reject any different mapping, even on a retry.
+func (c *Client) ResolveBucketName(ctx context.Context, name, expected string) (*BucketPreferences, error) {
+	if !bucketName.MatchString(name) || (expected != "" && !preferenceID.MatchString(expected)) {
+		return nil, errors.New("expected a handle/slug and optional stable Bucket ID")
+	}
+	prefs, err := c.preferences(ctx, "/v1/names/"+name, expected)
+	if err != nil {
+		return nil, err
+	}
+	if prefs.Name != name {
+		return nil, errors.New("unexpected name binding")
+	}
+	return prefs, nil
+}

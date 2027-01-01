@@ -240,6 +240,19 @@ the Bucket metadata and remains fixed for the stored dataset/branch state.
 The whole-file staging limit defaults to 256 MiB and is configurable with
 `filesystem.max_staged_file_bytes`.
 
+### Resolve a Gateway-local name
+
+```sh
+malt bucket preferences
+malt bucket resolve-name team/demo --expect-bucket "$BUCKET_ID"
+```
+
+Use the configured account credential. With no expected ID, resolution
+is for discovery only. Neither command changes the selected Bucket or
+follows a branch. Pin the Gateway and the stable ID together. A
+settings revision is independent of the publication revision. Changing
+history display in Studio leaves data and storage usage intact.
+
 ### Embed small plain files
 
 Use `malt add --inline-raw PATH` only in a managed unencrypted Bucket that
