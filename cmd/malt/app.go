@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/dewebprotocol/malt-client/transport"
 	"github.com/dewebprotocol/malt-client/unixfs"
 	"github.com/dewebprotocol/malt-core/maltcid"
+	"github.com/dewebprotocol/malt-core/protocol"
 	"github.com/ipfs/go-cid"
 	"github.com/spf13/cobra"
 )
@@ -26,7 +28,9 @@ func init() {
 		c.SilenceErrors = true
 		root, _ := c.Flags().GetString("root")
 		bucket, _ := c.Flags().GetString("bucket")
-		ctx, cancel := context.WithTimeout(c.Context(), 2*time.Minute)
+		// A full export may need several authenticated requests per path
+		// component, with the deployed edge admitting ten requests a second.
+		ctx, cancel := context.WithTimeout(c.Context(), 30*time.Minute)
 		defer cancel()
 		return exportApp(ctx, c.InOrStdin(), c.OutOrStdout(), bucket, root)
 	}}
@@ -57,10 +61,11 @@ func exportApp(ctx context.Context, in io.Reader, out io.Writer, bucket, root st
 	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
 		return invalid
 	}
-	client, err := transport.New(transport.Options{BaseURL: grant["gateway"], BucketID: bucket, TenantBearerToken: grant["token"], MaxBlobResponseBytes: 4 << 20})
+	gateway, err := transport.New(transport.Options{BaseURL: grant["gateway"], BucketID: bucket, TenantBearerToken: grant["token"], MaxBlobResponseBytes: 4 << 20})
 	if err != nil {
 		return invalid
 	}
+	client := &appExportReads{gateway: gateway}
 	info, err := client.GetBucket(ctx)
 	if err != nil || info.Role != "reader" || info.Encryption != "" || (info.State != "active" && info.State != "read_only") {
 		return denied
@@ -81,7 +86,7 @@ func exportApp(ctx context.Context, in io.Reader, out io.Writer, bucket, root st
 		return errors.New(`{"code":"VERIFY_FAILED"}`)
 	}
 	fresh, err := client.GetBucket(ctx)
-	if err != nil || fresh.Role != "reader" || fresh.Format() != info.Format() || fresh.State != info.State || fresh.TenantID != info.TenantID {
+	if err != nil || ctx.Err() != nil || fresh.Role != "reader" || fresh.Format() != info.Format() || fresh.State != info.State || fresh.TenantID != info.TenantID {
 		return denied
 	}
 	if err := json.NewEncoder(out).Encode(struct {
@@ -92,4 +97,50 @@ func exportApp(ctx context.Context, in io.Reader, out io.Writer, bucket, root st
 		return fmt.Errorf("write export: %w", err)
 	}
 	return nil
+}
+
+// appExportReads belongs to one sequential export. Keep the retry surface
+// limited to these three read operations, including the final grant check.
+type appExportReads struct {
+	gateway *transport.Client
+	next    time.Time
+}
+
+func (r *appExportReads) GetBucket(ctx context.Context) (*transport.Bucket, error) {
+	return readApp(ctx, r, func() (*transport.Bucket, error) { return r.gateway.GetBucket(ctx) })
+}
+
+func (r *appExportReads) Authenticate(ctx context.Context, q protocol.AuthenticationRequest) (*protocol.AuthenticationResult, error) {
+	return readApp(ctx, r, func() (*protocol.AuthenticationResult, error) { return r.gateway.Authenticate(ctx, q) })
+}
+
+func (r *appExportReads) Get(ctx context.Context, key cid.Cid) ([]byte, error) {
+	return readApp(ctx, r, func() ([]byte, error) { return r.gateway.Get(ctx, key) })
+}
+
+func readApp[T any](ctx context.Context, r *appExportReads, read func() (T, error)) (T, error) {
+	const interval = time.Second / 10
+	var zero T
+	for attempt := 0; ; attempt++ {
+		if delay := time.Until(r.next); delay > 0 {
+			select {
+			case <-ctx.Done():
+				return zero, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		// Pace subsequent requests only after a rate limit was observed.
+		if !r.next.IsZero() {
+			r.next = time.Now().Add(interval)
+		}
+		value, err := read()
+		var apiErr *transport.Error
+		if attempt == 4 || !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusTooManyRequests {
+			return value, err
+		}
+		r.next = time.Now().Add((2 * interval) << attempt)
+	}
 }

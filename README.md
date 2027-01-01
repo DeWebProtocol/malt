@@ -283,6 +283,12 @@ and emits one JSON document with `bucket_id`, `root`, `lock`, `records` and
 Use a dedicated, unencrypted Bucket. A projection filter cannot narrow the
 grant. Discard output on a nonzero exit from either process.
 
+Allow up to 30 minutes for a large export. After HTTP 429 the command
+retries the same read up to four times, waiting 200, 400, 800 and 1600 ms.
+It then limits request starts to ten per second for the rest of that export.
+Only Bucket metadata reads, authentication queries and CAS downloads
+use this policy. Expired or revoked grants stop the export without output.
+
 Completeness refers to the selected Root's manifest. The export never
 follows a head, accepts a Root locally or executes app code. The adapter
 must independently check the release and data version against a trusted,
