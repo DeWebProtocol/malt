@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	clientbackup "github.com/dewebprotocol/malt-client/application/backup"
@@ -599,6 +600,9 @@ func TestEncryptedSnapshotRejectsNonUTF8NameBeforeRemotePublication(t *testing.T
 	source := t.TempDir()
 	invalidName := string([]byte{'b', 'a', 'd', '-', 0xff})
 	if err := os.WriteFile(filepath.Join(source, invalidName), []byte("secret"), 0o600); err != nil {
+		if runtime.GOOS == "darwin" && errors.Is(err, syscall.EILSEQ) {
+			t.Skip("filesystem rejects non-UTF-8 names before snapshot creation")
+		}
 		t.Fatal(err)
 	}
 	snapshot, err := encrypted.NewSnapshot(encrypted.SnapshotOptions{

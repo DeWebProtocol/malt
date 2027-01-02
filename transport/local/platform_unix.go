@@ -203,7 +203,7 @@ func (s *platformStore) readBlock(ctx context.Context, shard, name string, maxBy
 		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
 			return nil, fmt.Errorf("%w: local CAS block path is unsafe", nodeapi.ErrCorruptedBlock)
 		}
-		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENODEV) {
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.ENXIO) || errors.Is(err, unix.ENODEV) || errors.Is(err, unix.EOPNOTSUPP) {
 			var stat unix.Stat_t
 			if inspectErr := unix.Fstatat(shardFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW); inspectErr == nil && unsafeUnixBlockMetadata(&stat) {
 				return nil, fmt.Errorf("%w: local CAS block exists but is unreadable or is not a regular file", nodeapi.ErrCorruptedBlock)

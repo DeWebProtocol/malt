@@ -177,6 +177,9 @@ func (p *Planner) Prepare(ctx context.Context, base cid.Cid, operations []journa
 	var build func(*treeNode) error
 	build = func(node *treeNode) error {
 		if node.kind != unixfsmodel.DirectoryEntryTypeDir {
+			if _, inline, err := unixfsmodel.InlineFile(node.key); err != nil || inline {
+				return err
+			}
 			if node.key.Prefix().Codec == cid.Raw {
 				plan.Required = append(plan.Required, node.key)
 			}

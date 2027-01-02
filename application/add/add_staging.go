@@ -3,6 +3,7 @@ package add
 import (
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -11,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/dewebprotocol/malt-client/unixfs"
+	model "github.com/dewebprotocol/malt-client/unixfs/model"
 	cid "github.com/ipfs/go-cid"
 )
 
@@ -247,6 +249,7 @@ func buildAddStagingTree(ctx context.Context, casClient addCASClient, remote pro
 	}
 
 	batcher := asAddCASBatcher(casClient)
+	batcher.inlineFiles = opts.InlineRaw
 	root := unixfs.NewStagedDirectory()
 	var files int
 	var bytesUploaded int64
@@ -726,7 +729,22 @@ func stageSingleFile(ctx context.Context, root *unixfs.StagedNode, casClient add
 		return 0, 0, fmt.Errorf("not a regular file: %s", localPath)
 	}
 
-	key, listBacked, err := unixfs.MaterializeStagedFilePayload(ctx, casClient, remote, f, info.Size(), addFixedChunkSize)
+	var key cid.Cid
+	var listBacked bool
+	// Apply the policy only to the whole file. A short final List chunk,
+	// manifest or metadata object still goes through its normal storage path.
+	if batch, ok := casClient.(*addCASBatcher); ok && batch.inlineFiles && info.Size() <= model.InlineRawLimit {
+		data, readErr := io.ReadAll(io.LimitReader(f, info.Size()+1))
+		if readErr != nil {
+			return 0, 0, readErr
+		}
+		if int64(len(data)) != info.Size() {
+			return 0, 0, fmt.Errorf("file size changed while staging %s", localPath)
+		}
+		key, err = model.InlineRaw(data)
+	} else {
+		key, listBacked, err = unixfs.MaterializeStagedFilePayload(ctx, casClient, remote, f, info.Size(), addFixedChunkSize)
+	}
 	if err != nil {
 		return 0, 0, fmt.Errorf("materialize file payload for %s: %w", localPath, err)
 	}
