@@ -35,10 +35,19 @@ var loginCmd = &cobra.Command{
 }
 
 func init() {
-	loginCmd.Flags().StringVar(&loginGateway, "gateway", "", "Gateway base URL (defaults to configuration)")
-	loginCmd.Flags().StringVar(&loginDevice, "device-name", "", "Device display name")
-	loginCmd.Flags().BoolVar(&loginNoBrowser, "no-browser", false, "Print the authorization URL without opening it")
+	bindLoginFlags(loginCmd)
 	rootCmd.AddCommand(loginCmd)
+	auth := &cobra.Command{Use: "auth", Short: "Manage device login for the signed-in operator"}
+	login := &cobra.Command{Use: loginCmd.Use, Short: loginCmd.Short, Args: loginCmd.Args, RunE: runLogin}
+	bindLoginFlags(login)
+	auth.AddCommand(login)
+	rootCmd.AddCommand(auth)
+}
+
+func bindLoginFlags(login *cobra.Command) {
+	login.Flags().StringVar(&loginGateway, "gateway", "", "Gateway base URL (defaults to configuration)")
+	login.Flags().StringVar(&loginDevice, "device-name", "", "Device display name")
+	login.Flags().BoolVar(&loginNoBrowser, "no-browser", false, "Print the authorization URL without opening it")
 }
 
 func runLogin(cmd *cobra.Command, _ []string) error {

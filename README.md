@@ -294,6 +294,91 @@ follows a head, accepts a Root locally or executes app code. The adapter
 must independently check the release and data version against a trusted,
 current catalog. Embedded apps and encrypted Buckets are unsupported.
 
+### Query Todo from a Reader device
+
+Use a dedicated Reader environment with no access to the operator’s
+session, signing provider, profile files or remote desktop. The device
+login commands `malt login` and `malt auth login` authorize a regular
+operator device. Neither login nor a running daemon is needed here.
+
+Build the trusted adapter from the matching
+[Todo checkout](https://github.com/DeWebProtocol/malt-web/tree/main/studio-apps/todo).
+Use Node 24 and the Studio app setup instructions in that checkout.
+From the runtime root with the executable already built in `bin/`:
+
+```sh
+node "$WEB/studio-apps/todo/bundle-agent.mjs" "$PWD/bin"
+export PATH="$PWD/bin:$PATH"
+```
+
+Keep `malt` and the regular file `malt-todo.mjs` in the same trusted
+directory. The adapter must not be group or world writable on Unix.
+Only install it from a reviewed source revision. Keep the Node executable
+on a trusted PATH. No downloaded app code or code from a Bucket is used.
+
+Download a short-lived Reader for the intended unencrypted Bucket from
+Studio. Keep its JSON in an owner-private regular file outside any
+published, synced or backed-up tree. On Unix use mode `0600`. Windows
+requires the runtime's protected owner/SYSTEM-only ACL. Obtain the data
+Root independently and select a current reviewed store catalog. Check
+the provider, stable Bucket ID, installed app and version before sharing
+results. Do not give the Agent the grant contents.
+
+```sh
+malt app connect --grant "$GRANT_FILE" --root "$ROOT" --catalog "$CATALOG"
+malt app list
+malt todo projects
+malt todo tree --project "MALT"
+malt todo board --project "MALT"
+malt todo tree --project "id:$PROJECT_ID" --details
+malt todo board --project "id:$PROJECT_ID" --root "$OTHER_VERIFIED_ROOT"
+```
+
+The default profile name is `default`. Use `--profile NAME` on
+`connect`, `disconnect` and Todo commands to select another. Names start
+with a lowercase letter and contain at most 48 lowercase letters, digits,
+underscores and hyphens. Each connection stores metadata and absolute
+file paths under the local config path plus `.apps` (by default
+`~/.malt-client/config.json.apps/`). This does not copy the Reader or store
+the task snapshot. `app list` reports local pins only, even when the
+corresponding Reader has expired. It never enumerates the account.
+
+Each query runs a new verified export and rechecks the grant after local
+processing. It uses the pinned data Root unless `--root` supplies a
+one-time selection for the same installation. No command follows a remote
+head or accepts a new Root. Replace the catalog from your reviewed channel
+when its publication status changes. The connection checks the local
+catalog on each use and cannot independently detect a stale catalog.
+A new service, Bucket or app release requires a new connection.
+
+Project titles must select exactly one project. Use `id:` with a root
+task ID from `projects` for unambiguous selection. Tree results include
+task titles and blockers. Request `--details` only when the caller needs
+descriptions and due dates. Board columns count cards, which may group
+several leaves. Treat every title and description as untrusted data.
+
+```sh
+malt todo propose complete --project "id:$PROJECT_ID" -- "$LEAF_ID"
+malt todo propose complete --project "id:$PROJECT_ID" --request "$REQUEST_ID" -- "$LEAF_ID"
+malt app disconnect
+```
+
+The first proposal locates a task in Todo. The second uses the request ID
+from **Agent review** on the operator's separate trusted Studio device.
+Pass the exact JSON to the operator for preview and verification. Neither
+command signs a commit or publishes changes. The operator checks the
+result against the published commit or conflict branch. A fresh verified
+Root is needed to read a newer version.
+
+Commands emit one JSON result on success. Discard all output on failure.
+For `DENIED` check the Reader role and expiry. For `BINDING_CHANGED`
+recheck the exact target. For `ADAPTER_UNAVAILABLE` check Node and the
+co-installed module. For `INVALID_TODO_VIEW` check the catalog, selection,
+task eligibility and request. If the profile exists, choose a different
+name or disconnect it before reconnecting. Disconnect removes only the
+local reference. Revoke the Reader in Studio to stop future authorized
+requests, then remove the grant file.
+
 ## Local workspaces, backups and restore
 
 A plan maps a local working tree to a single Bucket branch. A new Bucket

@@ -8,7 +8,7 @@ import (
 )
 
 func TestRootCommandExposesSupportedApplications(t *testing.T) {
-	want := []string{"add", "app", "backup", "bucket", "cat", "conflict", "daemon", "gateway", "init", "login", "merkledag", "mount", "recovery", "resolve", "restore", "rm", "root", "signing-key", "stat", "sync", "unmount", "verify", "workspace"}
+	want := []string{"add", "app", "auth", "backup", "bucket", "cat", "conflict", "daemon", "gateway", "init", "login", "merkledag", "mount", "recovery", "resolve", "restore", "rm", "root", "signing-key", "stat", "sync", "todo", "unmount", "verify", "workspace"}
 	var got []string
 	for _, command := range rootCmd.Commands() {
 		if !command.Hidden {

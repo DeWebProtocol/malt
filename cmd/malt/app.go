@@ -37,66 +37,105 @@ func init() {
 	export.Flags().String("root", "", "Caller-selected Root CID (required)")
 	export.Flags().String("bucket", "", "Expected Bucket ID (required)")
 	app.AddCommand(export)
+	addConnectedApps(app)
 	rootCmd.AddCommand(app)
 }
 
+var (
+	errAppInvalid = errors.New(`{"code":"INVALID_INPUT"}`)
+	errAppDenied  = errors.New(`{"code":"DENIED"}`)
+	bucketPattern = regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$")
+	readerToken   = regexp.MustCompile("^maltro[.][a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+$")
+)
+
+// The delegation never enters the public snapshot, profile or Node process.
+type appGrant struct {
+	gateway, bucket, token string
+}
+
+func parseGrant(raw []byte) (appGrant, error) {
+	var fields map[string]string
+	if len(raw) > 8192 || strictjson.Decode(raw, &fields) != nil || len(fields) != 3 ||
+		!bucketPattern.MatchString(fields["bucket_id"]) || !readerToken.MatchString(fields["token"]) {
+		return appGrant{}, errAppInvalid
+	}
+	u, err := url.Parse(fields["gateway"])
+	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
+		return appGrant{}, errAppInvalid
+	}
+	return appGrant{fields["gateway"], fields["bucket_id"], fields["token"]}, nil
+}
+
+type verifiedApp struct {
+	*application.AppSnapshot
+	Bucket   string `json:"bucket_id"`
+	Complete bool   `json:"complete"`
+}
+
 func exportApp(ctx context.Context, in io.Reader, out io.Writer, bucket, root string) error {
-	// Do not expose gateway error text, record paths or credentials in diagnostics.
-	invalid := errors.New(`{"code":"INVALID_INPUT"}`)
-	denied := errors.New(`{"code":"DENIED"}`)
+	raw, err := io.ReadAll(io.LimitReader(in, 8193))
+	if err != nil {
+		return errAppInvalid
+	}
+	grant, err := parseGrant(raw)
+	if err != nil || grant.bucket != bucket {
+		return errAppInvalid
+	}
+	snapshot, err := loadVerifiedApp(ctx, grant, root, nil)
+	if err != nil {
+		return err
+	}
+	if err := json.NewEncoder(out).Encode(snapshot); err != nil {
+		return fmt.Errorf("write export: %w", err)
+	}
+	return nil
+}
+
+// The optional local projection is trusted code. Its result must stay private
+// until the same Reader's authority has been checked again after processing.
+func loadVerifiedApp(ctx context.Context, grant appGrant, root string, project func(verifiedApp) error) (verifiedApp, error) {
 	key, err := cid.Decode(root)
 	if err != nil {
-		return invalid
+		return verifiedApp{}, errAppInvalid
 	}
 	if _, _, err = maltcid.ParseRoot(key); err != nil {
-		return invalid
+		return verifiedApp{}, errAppInvalid
 	}
-	var grant map[string]string
-	raw, err := io.ReadAll(io.LimitReader(in, 8193))
-	if err != nil || len(raw) > 8192 || strictjson.Decode(raw, &grant) != nil || len(grant) != 3 || grant["bucket_id"] != bucket ||
-		!regexp.MustCompile("^[a-zA-Z0-9_-]{1,128}$").MatchString(bucket) || !regexp.MustCompile("^maltro[.][a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+$").MatchString(grant["token"]) {
-		return invalid
-	}
-	u, err := url.Parse(grant["gateway"])
-	if err != nil || u.Host == "" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
-		return invalid
-	}
-	gateway, err := transport.New(transport.Options{BaseURL: grant["gateway"], BucketID: bucket, TenantBearerToken: grant["token"], MaxBlobResponseBytes: 4 << 20})
+	gateway, err := transport.New(transport.Options{BaseURL: grant.gateway, BucketID: grant.bucket, TenantBearerToken: grant.token, MaxBlobResponseBytes: 4 << 20})
 	if err != nil {
-		return invalid
+		return verifiedApp{}, errAppInvalid
 	}
 	client := &appExportReads{gateway: gateway}
 	info, err := client.GetBucket(ctx)
 	if err != nil || info.Role != "reader" || info.Encryption != "" || (info.State != "active" && info.State != "read_only") {
-		return denied
+		return verifiedApp{}, errAppDenied
 	}
 	reader, err := unixfs.NewReader(unixfs.ReaderOptions{Layout: unixfs.LayoutKind(info.Layout), Remote: client, Blocks: client})
 	if err != nil {
-		return invalid
+		return verifiedApp{}, errAppInvalid
 	}
 	result, err := application.ExportApp(ctx, reader, key)
 	if err != nil {
 		var apiErr *transport.Error
 		if errors.As(err, &apiErr) && (apiErr.StatusCode == 401 || apiErr.StatusCode == 403) {
-			return denied
+			return verifiedApp{}, errAppDenied
 		}
 		if errors.Is(err, application.ErrIncompleteApp) {
-			return errors.New(`{"code":"INCOMPLETE_VIEW"}`)
+			return verifiedApp{}, errors.New(`{"code":"INCOMPLETE_VIEW"}`)
 		}
-		return errors.New(`{"code":"VERIFY_FAILED"}`)
+		return verifiedApp{}, errors.New(`{"code":"VERIFY_FAILED"}`)
+	}
+	snapshot := verifiedApp{result, grant.bucket, true}
+	if project != nil {
+		if err := project(snapshot); err != nil {
+			return verifiedApp{}, err
+		}
 	}
 	fresh, err := client.GetBucket(ctx)
 	if err != nil || ctx.Err() != nil || fresh.Role != "reader" || fresh.Format() != info.Format() || fresh.State != info.State || fresh.TenantID != info.TenantID {
-		return denied
+		return verifiedApp{}, errAppDenied
 	}
-	if err := json.NewEncoder(out).Encode(struct {
-		*application.AppSnapshot
-		Bucket   string `json:"bucket_id"`
-		Complete bool   `json:"complete"`
-	}{result, bucket, true}); err != nil {
-		return fmt.Errorf("write export: %w", err)
-	}
-	return nil
+	return snapshot, nil
 }
 
 // appExportReads belongs to one sequential export. Keep the retry surface
